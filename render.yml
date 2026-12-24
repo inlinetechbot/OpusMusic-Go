@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: opusmusic-go
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: LOGGER_ID
+        sync: false
+      - key: MONGO_URL
+        sync: false
+      - key: SESSION
+        sync: false
+      - key: CACHE_ID
+        sync: false
+      - key: OPUSDL_URL
+        sync: false
+      - key: OPUSDL_KEY
+        sync: false
+      - key: COOKIES_URL
+        sync: false

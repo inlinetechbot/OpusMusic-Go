@@ -1,0 +1,411 @@
+package youtube
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"opusmusic-go/internal/queue"
+)
+
+var (
+	ytValidRe   = regexp.MustCompile(`(?i)(https?://)?(www\.|m\.|music\.)?(youtube\.com/(watch\?v=|shorts/|playlist\?list=)|youtu\.be/)([A-Za-z0-9_-]{11}|[A-Za-z0-9_-]{12,})`)
+	ytInvalidRe = regexp.MustCompile(`(?i)(https?://)?(www\.|m\.|music\.)?youtube\.com/(channel/|c/|user/|@|results\?|feed/|clip/|live/|embed/|hashtag/|post/|community)`)
+	ytIDRe      = regexp.MustCompile(`(?:watch\?v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})`)
+)
+
+func ValidURL(raw string) bool {
+	return raw != "" && ytValidRe.MatchString(raw)
+}
+
+func InvalidURL(raw string) bool {
+	return raw != "" && ytInvalidRe.MatchString(raw)
+}
+
+func ExtractVideoID(raw string) string {
+	m := ytIDRe.FindStringSubmatch(raw)
+	if len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+func ToSeconds(dur string) int {
+	dur = strings.TrimSpace(dur)
+	if dur == "" {
+		return 0
+	}
+	parts := strings.Split(dur, ":")
+	total := 0
+	mul := 1
+	for i := len(parts) - 1; i >= 0; i-- {
+		v, err := strconv.Atoi(strings.TrimSpace(parts[i]))
+		if err != nil {
+			return 0
+		}
+		total += v * mul
+		mul *= 60
+	}
+	return total
+}
+
+func FormatDuration(sec int) string {
+	if sec <= 0 {
+		return "00:00"
+	}
+	h := sec / 3600
+	m := (sec % 3600) / 60
+	s := sec % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%02d:%02d", m, s)
+}
+
+// Search searches YouTube quickly via Innertube HTTP API (~150-300ms) and falls back to yt-dlp.
+func (c *Client) Search(ctx context.Context, query string, msgID int64, video bool, user string) (*queue.Item, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil, fmt.Errorf("empty query")
+	}
+
+	if vid := ExtractVideoID(query); vid != "" {
+		if item, err := c.searchInnertubeOne(ctx, vid, msgID, video, user); err == nil && item != nil {
+			return item, nil
+		}
+		return c.searchYtDlpOne(ctx, c.baseURL+vid, msgID, video, user)
+	}
+
+	items, err := c.SearchMany(ctx, query, 3, video, user)
+	if err == nil && len(items) > 0 {
+		items[0].MessageID = msgID
+		return items[0], nil
+	}
+	return c.searchYtDlpOne(ctx, "ytsearch1:"+query, msgID, video, user)
+}
+
+func (c *Client) searchInnertubeOne(ctx context.Context, vid string, msgID int64, video bool, user string) (*queue.Item, error) {
+	items, err := c.SearchMany(ctx, vid, 5, video, user)
+	if err != nil {
+		return nil, err
+	}
+	for _, it := range items {
+		if it.ID == vid {
+			it.MessageID = msgID
+			return it, nil
+		}
+	}
+	if len(items) > 0 {
+		items[0].MessageID = msgID
+		return items[0], nil
+	}
+	return nil, fmt.Errorf("not found")
+}
+
+// SearchMany performs a single fast YouTube Innertube HTTP search returning up to limit results.
+func (c *Client) SearchMany(ctx context.Context, query string, limit int, video bool, user string) ([]*queue.Item, error) {
+	payload := map[string]any{
+		"context": map[string]any{
+			"client": map[string]any{
+				"clientName":    "WEB",
+				"clientVersion": "2.20250601.00.00",
+				"hl":            "en",
+				"gl":            "US",
+			},
+		},
+		"query": query,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://www.youtube.com/youtubei/v1/search?prettyPrint=false", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("innertube status %d", resp.StatusCode)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+
+	var items []*queue.Item
+	extractVideoRenderers(parsed, limit, func(vr map[string]any) {
+		it := videoRendererToItem(vr, c.baseURL, video, user)
+		if it != nil {
+			items = append(items, it)
+		}
+	})
+	if len(items) == 0 {
+		return nil, fmt.Errorf("innertube returned 0 results")
+	}
+	return items, nil
+}
+
+func extractVideoRenderers(node any, limit int, onFound func(map[string]any)) {
+	if limit > 0 {
+		// walk recursively until limit items collected
+	}
+	var count int
+	var walk func(any)
+	walk = func(n any) {
+		if limit > 0 && count >= limit {
+			return
+		}
+		switch v := n.(type) {
+		case map[string]any:
+			if vr, ok := v["videoRenderer"].(map[string]any); ok {
+				onFound(vr)
+				count++
+				return
+			}
+			for _, child := range v {
+				walk(child)
+				if limit > 0 && count >= limit {
+					return
+				}
+			}
+		case []any:
+			for _, child := range v {
+				walk(child)
+				if limit > 0 && count >= limit {
+					return
+				}
+			}
+		}
+	}
+	walk(node)
+}
+
+func videoRendererToItem(vr map[string]any, baseURL string, video bool, user string) *queue.Item {
+	vid, _ := vr["videoId"].(string)
+	if vid == "" {
+		return nil
+	}
+	title := extractRunsText(vr["title"])
+	if title == "" {
+		title = "Unknown"
+	}
+	if len([]rune(title)) > 48 {
+		r := []rune(title)
+		title = string(r[:48])
+	}
+
+	dur := extractSimpleOrRuns(vr["lengthText"])
+	if dur == "" {
+		dur = "00:00"
+	}
+	durSec := ToSeconds(dur)
+	if durSec == 0 {
+		// Live streams typically lack lengthText
+		return nil
+	}
+
+	channel := extractRunsText(vr["ownerText"])
+	if channel == "" {
+		channel = extractRunsText(vr["longBylineText"])
+	}
+	views := extractSimpleOrRuns(vr["shortViewCountText"])
+
+	thumb := fmt.Sprintf("https://i.ytimg.com/vi/%s/hqdefault.jpg", vid)
+	if thObj, ok := vr["thumbnail"].(map[string]any); ok {
+		if arr, ok := thObj["thumbnails"].([]any); ok && len(arr) > 0 {
+			if last, ok := arr[len(arr)-1].(map[string]any); ok {
+				if u, _ := last["url"].(string); u != "" {
+					thumb = strings.Split(u, "?")[0]
+				}
+			}
+		}
+	}
+
+	return &queue.Item{
+		ID:          vid,
+		ChannelName: channel,
+		Duration:    dur,
+		DurationSec: durSec,
+		Title:       title,
+		URL:         baseURL + vid,
+		Thumbnail:   thumb,
+		User:        user,
+		ViewCount:   views,
+		Video:       video,
+	}
+}
+
+func extractRunsText(v any) string {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return ""
+	}
+	if s, ok := m["simpleText"].(string); ok {
+		return s
+	}
+	if runs, ok := m["runs"].([]any); ok {
+		var sb strings.Builder
+		for _, r := range runs {
+			if rm, ok := r.(map[string]any); ok {
+				if t, ok := rm["text"].(string); ok {
+					sb.WriteString(t)
+				}
+			}
+		}
+		return sb.String()
+	}
+	return ""
+}
+
+func extractSimpleOrRuns(v any) string {
+	return extractRunsText(v)
+}
+
+type ytdlpInfo struct {
+	ID          string      `json:"id"`
+	Title       string      `json:"title"`
+	Uploader    string      `json:"uploader"`
+	Channel     string      `json:"channel"`
+	Duration    float64     `json:"duration"`
+	Thumbnail   string      `json:"thumbnail"`
+	WebpageURL  string      `json:"webpage_url"`
+	URL         string      `json:"url"`
+	ViewCount   int64       `json:"view_count"`
+	Entries     []ytdlpInfo `json:"entries"`
+}
+
+func (c *Client) searchYtDlpOne(ctx context.Context, target string, msgID int64, video bool, user string) (*queue.Item, error) {
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, "yt-dlp", "--no-warnings", "--flat-playlist", "--dump-single-json", target)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("yt-dlp search: %w", err)
+	}
+
+	var info ytdlpInfo
+	if err := json.Unmarshal(out, &info); err != nil {
+		return nil, err
+	}
+	if len(info.Entries) > 0 {
+		info = info.Entries[0]
+	}
+	if info.ID == "" {
+		return nil, fmt.Errorf("no entry found")
+	}
+
+	durSec := int(info.Duration)
+	ch := info.Channel
+	if ch == "" {
+		ch = info.Uploader
+	}
+	link := info.WebpageURL
+	if link == "" {
+		link = c.baseURL + info.ID
+	}
+	thumb := info.Thumbnail
+	if thumb == "" {
+		thumb = fmt.Sprintf("https://i.ytimg.com/vi/%s/hqdefault.jpg", info.ID)
+	}
+	title := info.Title
+	if len([]rune(title)) > 48 {
+		title = string([]rune(title)[:48])
+	}
+	return &queue.Item{
+		ID:          info.ID,
+		ChannelName: ch,
+		Duration:    FormatDuration(durSec),
+		DurationSec: durSec,
+		MessageID:   msgID,
+		Title:       title,
+		Thumbnail:   strings.Split(thumb, "?")[0],
+		URL:         link,
+		User:        user,
+		Video:       video,
+	}, nil
+}
+
+func (c *Client) Playlist(ctx context.Context, limit int, user, url string, video bool) ([]*queue.Item, error) {
+	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(
+		runCtx,
+		"yt-dlp",
+		"--no-warnings",
+		"--flat-playlist",
+		"--playlist-end", strconv.Itoa(limit),
+		"--dump-single-json",
+		url,
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+
+	var info ytdlpInfo
+	if err := json.Unmarshal(out, &info); err != nil {
+		return nil, err
+	}
+
+	var tracks []*queue.Item
+	for _, entry := range info.Entries {
+		if entry.ID == "" {
+			continue
+		}
+		durSec := int(entry.Duration)
+		ch := entry.Channel
+		if ch == "" {
+			ch = entry.Uploader
+		}
+		thumb := entry.Thumbnail
+		if thumb == "" {
+			thumb = fmt.Sprintf("https://i.ytimg.com/vi/%s/hqdefault.jpg", entry.ID)
+		}
+		title := entry.Title
+		if title == "" {
+			title = "Unknown"
+		}
+		if len([]rune(title)) > 48 {
+			title = string([]rune(title)[:48])
+		}
+		tracks = append(tracks, &queue.Item{
+			ID:          entry.ID,
+			ChannelName: ch,
+			Duration:    FormatDuration(durSec),
+			DurationSec: durSec,
+			Title:       title,
+			Thumbnail:   strings.Split(thumb, "?")[0],
+			URL:         c.baseURL + entry.ID,
+			User:        user,
+			Video:       video,
+		})
+	}
+	return tracks, nil
+}

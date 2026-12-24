@@ -1,0 +1,655 @@
+package youtube
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/PaulSonOfLars/gotgbot/v2"
+	"opusmusic-go/internal/config"
+	"opusmusic-go/internal/db"
+)
+
+const (
+	DownloadDir        = "downloads"
+	CookieDir          = "cookies"
+	FailThreshold      = 3
+	BlockDuration      = 10 * time.Minute
+	QuotaBlockDuration = 60 * time.Minute
+	MaxUploadBytes     = 48 * 1024 * 1024
+	MinMediaBytes      = 10_000
+)
+
+var (
+	audioExts = []string{"mp3", "m4a", "webm", "opus", "ogg", "aac"}
+	videoExts = []string{"mp4", "mkv", "webm"}
+)
+
+type apiEndpoint struct {
+	baseURL string
+	key     string
+	index   int
+}
+
+type CacheStorage interface {
+	FetchCachedMedia(ctx context.Context, cacheChatID, msgID int64, fileID, destPath string) error
+	UploadCachedMedia(ctx context.Context, cacheChatID int64, videoID, filePath string, video bool) (fileID string, msgID int64, err error)
+}
+
+type Client struct {
+	cfg        *config.Config
+	db         *db.Database
+	bot        *gotgbot.Bot
+	storage    CacheStorage
+	baseURL    string
+	httpClient *http.Client
+	apis       []apiEndpoint
+
+	cbMu         sync.Mutex
+	failCount    map[string]int
+	blockedUntil map[string]time.Time
+	apiIdx       int
+
+	locksMu sync.Mutex
+	locks   map[string]*sync.Mutex
+
+	uploadMu  sync.Mutex
+	uploading map[string]bool
+
+	cookieMu sync.RWMutex
+	cookies  []string
+}
+
+func New(cfg *config.Config, database *db.Database, bot *gotgbot.Bot) *Client {
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   20 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 20,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	c := &Client{
+		cfg:          cfg,
+		db:           database,
+		bot:          bot,
+		baseURL:      "https://www.youtube.com/watch?v=",
+		httpClient:   &http.Client{Transport: transport},
+		failCount:    make(map[string]int),
+		blockedUntil: make(map[string]time.Time),
+		locks:        make(map[string]*sync.Mutex),
+		uploading:    make(map[string]bool),
+	}
+
+	if cfg.OpusDLURL != "" {
+		for i, k := range cfg.OpusDLKeys {
+			c.apis = append(c.apis, apiEndpoint{
+				baseURL: cfg.OpusDLURL,
+				key:     k,
+				index:   i + 1,
+			})
+		}
+	}
+	if len(c.apis) == 0 {
+		slog.Warn("OPUSDL_URL / OPUSDL_KEY not set; yt-dlp fallback only")
+	}
+	_ = os.MkdirAll(DownloadDir, 0o755)
+	_ = os.MkdirAll(CookieDir, 0o755)
+	c.scanCookies()
+	return c
+}
+
+func (c *Client) SetCacheStorage(s CacheStorage) {
+	c.storage = s
+}
+
+func (c *Client) LogVersion() {
+	out, err := exec.Command("yt-dlp", "--version").Output()
+	if err != nil {
+		slog.Warn("yt-dlp version check failed", "error", err)
+		return
+	}
+	slog.Info("yt-dlp version", "version", strings.TrimSpace(string(out)))
+}
+
+func (c *Client) SaveCookies(ctx context.Context, urls []string) {
+	if len(urls) == 0 {
+		return
+	}
+	saved := 0
+	for i, raw := range urls {
+		link := raw
+		if strings.Contains(raw, "batbin.me") {
+			parts := strings.Split(strings.TrimRight(raw, "/"), "/")
+			link = "https://batbin.me/raw/" + parts[len(parts)-1]
+		}
+		dest := filepath.Join(CookieDir, fmt.Sprintf("cookie_%d.txt", i))
+		var body []byte
+		for attempt := 0; attempt < 3; attempt++ {
+			reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, link, nil)
+			if err != nil {
+				cancel()
+				break
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36")
+			req.Header.Set("Accept", "text/plain,*/*")
+			resp, err := c.httpClient.Do(req)
+			if err == nil && resp.StatusCode == http.StatusOK {
+				body, _ = io.ReadAll(io.LimitReader(resp.Body, 5*1024*1024))
+				resp.Body.Close()
+				cancel()
+				break
+			}
+			if resp != nil {
+				resp.Body.Close()
+			}
+			cancel()
+			time.Sleep(2 * time.Second)
+		}
+		if len(body) == 0 {
+			continue
+		}
+		if err := os.WriteFile(dest, body, 0o644); err != nil {
+			continue
+		}
+		if isNetscapeCookie(dest) {
+			saved++
+		} else {
+			_ = os.Remove(dest)
+		}
+	}
+	c.scanCookies()
+	slog.Info("Cookies saved", "saved", saved, "total", len(urls))
+}
+
+func (c *Client) scanCookies() {
+	entries, err := os.ReadDir(CookieDir)
+	if err != nil {
+		return
+	}
+	var valid []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".txt") {
+			continue
+		}
+		p := filepath.Join(CookieDir, e.Name())
+		if isNetscapeCookie(p) {
+			valid = append(valid, p)
+		}
+	}
+	c.cookieMu.Lock()
+	c.cookies = valid
+	c.cookieMu.Unlock()
+}
+
+func (c *Client) randomCookie() string {
+	c.cookieMu.RLock()
+	defer c.cookieMu.RUnlock()
+	if len(c.cookies) == 0 {
+		return ""
+	}
+	return c.cookies[rand.Intn(len(c.cookies))]
+}
+
+func isNetscapeCookie(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 32)
+	n, _ := f.Read(buf)
+	head := string(buf[:n])
+	return strings.HasPrefix(head, "# Netscape") || strings.HasPrefix(head, "# HTTP Cookie")
+}
+
+func LooksLikeMedia(path string) bool {
+	st, err := os.Stat(path)
+	if err != nil || st.Size() < MinMediaBytes {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 16)
+	n, err := f.Read(buf)
+	if err != nil || n == 0 {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(buf[:n]))
+	if trimmed == "" {
+		return false
+	}
+	return trimmed[0] != '{' && trimmed[0] != '<' && trimmed[0] != '['
+}
+
+func (c *Client) FindDownloaded(videoID string, video bool) string {
+	exts := audioExts
+	if video {
+		exts = videoExts
+	}
+	for _, ext := range exts {
+		p := filepath.Join(DownloadDir, videoID+"."+ext)
+		if LooksLikeMedia(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+func (c *Client) videoLock(videoID string, video bool) *sync.Mutex {
+	vint := 0
+	if video {
+		vint = 1
+	}
+	key := fmt.Sprintf("%s:%d", videoID, vint)
+
+	c.locksMu.Lock()
+	defer c.locksMu.Unlock()
+	if len(c.locks) > 500 {
+		c.locks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := c.locks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		c.locks[key] = mu
+	}
+	return mu
+}
+
+// Download runs singleflight-locked lookup: Disk -> Telegram Cache -> OPUSDL API race -> yt-dlp fallback.
+func (c *Client) Download(ctx context.Context, videoID string, video bool) (string, error) {
+	mu := c.videoLock(videoID, video)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if p := c.FindDownloaded(videoID, video); p != "" {
+		return p, nil
+	}
+
+	if c.cfg.CacheID != 0 {
+		if p := c.cacheGet(ctx, videoID, video); p != "" {
+			return p, nil
+		}
+	}
+
+	start := time.Now()
+	var filePath string
+	if c.cfg.UseAPI && len(c.apis) > 0 {
+		filePath = c.apiDownload(ctx, videoID, video)
+		if filePath != "" {
+			slog.Info("API download success", "id", videoID, "elapsed", time.Since(start).Round(time.Millisecond))
+		}
+	}
+
+	if filePath == "" {
+		t1 := time.Now()
+		filePath = c.ytdlpDownload(ctx, videoID, video)
+		if filePath != "" {
+			slog.Info("yt-dlp download success", "id", videoID, "elapsed", time.Since(t1).Round(time.Millisecond))
+		}
+	}
+
+	if filePath == "" {
+		return "", fmt.Errorf("download failed for %s", videoID)
+	}
+
+	if c.cfg.CacheID != 0 {
+		go c.cachePut(videoID, filePath, video)
+	}
+	return filePath, nil
+}
+
+// ── OPUSDL API Race + Circuit Breaker ────────────────────────────────────────
+
+func (c *Client) apiKeyID(api apiEndpoint) string {
+	return api.baseURL + "::" + api.key
+}
+
+func (c *Client) isBlocked(api apiEndpoint) bool {
+	c.cbMu.Lock()
+	defer c.cbMu.Unlock()
+	id := c.apiKeyID(api)
+	if until, ok := c.blockedUntil[id]; ok && time.Now().Before(until) {
+		return true
+	}
+	if c.failCount[id] >= FailThreshold {
+		c.failCount[id] = 0
+	}
+	return false
+}
+
+func (c *Client) markFail(api apiEndpoint, dur time.Duration, instant bool) {
+	c.cbMu.Lock()
+	defer c.cbMu.Unlock()
+	id := c.apiKeyID(api)
+	if instant {
+		c.failCount[id] = FailThreshold
+	} else {
+		c.failCount[id]++
+	}
+	if c.failCount[id] >= FailThreshold {
+		c.blockedUntil[id] = time.Now().Add(dur)
+		slog.Warn("API slot blocked", "slot", api.index, "minutes", int(dur.Minutes()))
+	}
+}
+
+func (c *Client) markSuccess(api apiEndpoint) {
+	c.cbMu.Lock()
+	defer c.cbMu.Unlock()
+	id := c.apiKeyID(api)
+	c.failCount[id] = 0
+	delete(c.blockedUntil, id)
+}
+
+func (c *Client) apiDownload(ctx context.Context, videoID string, video bool) string {
+	var available []apiEndpoint
+	for _, api := range c.apis {
+		if !c.isBlocked(api) {
+			available = append(available, api)
+		}
+	}
+	if len(available) == 0 {
+		return ""
+	}
+
+	c.cbMu.Lock()
+	start := c.apiIdx % len(available)
+	c.apiIdx++
+	c.cbMu.Unlock()
+
+	ordered := append(available[start:], available[:start]...)
+	if len(ordered) > c.cfg.APIRace {
+		ordered = ordered[:c.cfg.APIRace]
+	}
+
+	ext := "mp3"
+	if video {
+		ext = "mp4"
+	}
+	finalPath := filepath.Join(DownloadDir, videoID+"."+ext)
+
+	raceCtx, cancel := context.WithTimeout(ctx, time.Duration(c.cfg.APITotalTimeout)*time.Second)
+	defer cancel()
+
+	type raceResult struct {
+		tmpPath string
+		api     apiEndpoint
+	}
+	winCh := make(chan raceResult, len(ordered))
+	var wg sync.WaitGroup
+
+	for slot, api := range ordered {
+		wg.Add(1)
+		go func(slot int, api apiEndpoint) {
+			defer wg.Done()
+			tmp := c.trySingleAPI(raceCtx, api, videoID, video, ext, slot)
+			if tmp != "" {
+				select {
+				case winCh <- raceResult{tmpPath: tmp, api: api}:
+				default:
+					_ = os.Remove(tmp)
+				}
+			}
+		}(slot, api)
+	}
+
+	go func() {
+		wg.Wait()
+		close(winCh)
+	}()
+
+	winner, ok := <-winCh
+	cancel() // immediately cancel losing API downloads
+	if !ok || winner.tmpPath == "" {
+		return ""
+	}
+
+	if err := os.Rename(winner.tmpPath, finalPath); err != nil {
+		_ = os.Remove(winner.tmpPath)
+		return ""
+	}
+	// Clean any stray winners
+	for extra := range winCh {
+		if extra.tmpPath != "" && extra.tmpPath != winner.tmpPath {
+			_ = os.Remove(extra.tmpPath)
+		}
+	}
+	return finalPath
+}
+
+func (c *Client) trySingleAPI(ctx context.Context, api apiEndpoint, videoID string, video bool, ext string, slot int) string {
+	tmp := filepath.Join(DownloadDir, fmt.Sprintf("%s.%s.%d.part", videoID, ext, slot))
+	q := url.Values{}
+	q.Set("url", c.baseURL+videoID)
+	if video {
+		q.Set("type", "video")
+	} else {
+		q.Set("type", "audio")
+	}
+	if api.key != "" {
+		q.Set("api_key", api.key)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api.baseURL+"/download?"+q.Encode(), nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		if ctx.Err() == nil {
+			c.markFail(api, BlockDuration, false)
+		}
+		return ""
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 429 {
+			c.markFail(api, QuotaBlockDuration, true)
+		} else {
+			c.markFail(api, BlockDuration, false)
+		}
+		return ""
+	}
+
+	f, err := os.Create(tmp)
+	if err != nil {
+		return ""
+	}
+	buf := make([]byte, 128*1024)
+	_, copyErr := io.CopyBuffer(f, resp.Body, buf)
+	closeErr := f.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(tmp)
+		if ctx.Err() == nil {
+			c.markFail(api, BlockDuration, false)
+		}
+		return ""
+	}
+
+	if LooksLikeMedia(tmp) {
+		c.markSuccess(api)
+		return tmp
+	}
+	_ = os.Remove(tmp)
+	c.markFail(api, BlockDuration, false)
+	return ""
+}
+
+// ── yt-dlp fallback ──────────────────────────────────────────────────────────
+
+func (c *Client) ytdlpDownload(ctx context.Context, videoID string, video bool) string {
+	cookie := c.randomCookie()
+	attempts := []string{""}
+	if cookie != "" {
+		attempts = []string{cookie, ""}
+	}
+
+	for _, ck := range attempts {
+		if p := c.ytdlpRun(ctx, videoID, video, ck); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+func (c *Client) ytdlpRun(ctx context.Context, videoID string, video bool, cookie string) string {
+	runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	args := []string{
+		"--quiet",
+		"--no-warnings",
+		"--no-playlist",
+		"--no-check-certificates",
+		"--retries", "3",
+		"--fragment-retries", "3",
+		"--socket-timeout", "20",
+		"--geo-bypass",
+		"--match-filter", fmt.Sprintf("duration < %d", c.cfg.DurationLimit),
+		"-o", filepath.Join(DownloadDir, "%(id)s.%(ext)s"),
+	}
+	if video {
+		args = append(args, "-f", "bestvideo[height<=720]+bestaudio/best[height<=720]/best", "--merge-output-format", "mp4")
+	} else {
+		args = append(args, "-f", "bestaudio[ext=m4a]/bestaudio/best")
+	}
+	if cookie != "" {
+		args = append(args, "--cookies", cookie)
+	}
+	args = append(args, c.baseURL+videoID)
+
+	cmd := exec.CommandContext(runCtx, "yt-dlp", args...)
+	if err := cmd.Run(); err != nil {
+		slog.Warn("yt-dlp failed", "id", videoID, "cookie", cookie != "", "error", err)
+	}
+
+	if p := c.FindDownloaded(videoID, video); p != "" {
+		return p
+	}
+	matches, _ := filepath.Glob(filepath.Join(DownloadDir, videoID+".*"))
+	for _, m := range matches {
+		if strings.HasSuffix(m, ".part") || strings.HasSuffix(m, ".ytdl") {
+			continue
+		}
+		if LooksLikeMedia(m) {
+			return m
+		}
+	}
+	return ""
+}
+
+// ── Telegram Cache Group (MongoDB songcache + MTProto storage) ───────────────
+
+func cacheKey(videoID string, video bool) string {
+	if video {
+		return videoID + ":v"
+	}
+	return videoID
+}
+
+func (c *Client) cacheGet(ctx context.Context, videoID string, video bool) string {
+	if c.storage == nil {
+		return ""
+	}
+	key := cacheKey(videoID, video)
+	entry, err := c.db.GetSongCache(ctx, key)
+	if err != nil || entry == nil {
+		return ""
+	}
+
+	ext := entry.Ext
+	if ext == "" {
+		if video {
+			ext = "mp4"
+		} else {
+			ext = "mp3"
+		}
+	}
+	dest := filepath.Join(DownloadDir, videoID+"."+ext)
+	_ = os.Remove(dest)
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+
+	if err := c.storage.FetchCachedMedia(fetchCtx, c.cfg.CacheID, entry.MessageID, entry.FileID, dest); err == nil && LooksLikeMedia(dest) {
+		slog.Info("Cache hit", "id", videoID, "video", video)
+		return dest
+	}
+	_ = os.Remove(dest)
+	c.db.DeleteSongCache(ctx, key)
+	return ""
+}
+
+func (c *Client) cachePut(videoID, filePath string, video bool) {
+	if c.storage == nil || c.cfg.CacheID == 0 || filePath == "" {
+		return
+	}
+	key := cacheKey(videoID, video)
+
+	c.uploadMu.Lock()
+	if c.uploading[key] {
+		c.uploadMu.Unlock()
+		return
+	}
+	c.uploading[key] = true
+	c.uploadMu.Unlock()
+
+	defer func() {
+		c.uploadMu.Lock()
+		delete(c.uploading, key)
+		c.uploadMu.Unlock()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	if existing, _ := c.db.GetSongCache(ctx, key); existing != nil {
+		return
+	}
+	st, err := os.Stat(filePath)
+	if err != nil || st.Size() > MaxUploadBytes {
+		return
+	}
+
+	// One upload at a time to keep RAM tiny
+	c.uploadMu.Lock()
+	fileID, msgID, err := c.storage.UploadCachedMedia(ctx, c.cfg.CacheID, videoID, filePath, video)
+	c.uploadMu.Unlock()
+	if err != nil {
+		slog.Warn("Cache upload failed", "id", videoID, "error", err)
+		return
+	}
+
+	ext := strings.TrimPrefix(filepath.Ext(filePath), ".")
+	if ext == "" {
+		if video {
+			ext = "mp4"
+		} else {
+			ext = "mp3"
+		}
+	}
+	_ = c.db.PutSongCache(ctx, db.SongCacheEntry{
+		ID:        key,
+		FileID:    fileID,
+		MessageID: msgID,
+		Ext:       ext,
+	})
+	slog.Info("Saved to cache group", "id", videoID)
+}

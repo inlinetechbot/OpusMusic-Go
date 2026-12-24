@@ -1,0 +1,12 @@
+.env
+!sample.env
+log.txt
+*.session
+opusmusic
+downloads/
+cache/
+cookies/*.txt
+ntgcalls/
+libntgcalls.*
+ntgcalls.*
+glibc_compatibility.h
