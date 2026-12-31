@@ -928,6 +928,70 @@ type TableRow struct {
 	Value string
 }
 
+// SendStartCard renders the /start welcome message with clean free Bot API 10.1+ blocks
+// (Media + SectionHeading + PullQuotation + ExpandableBlockQuotation + Divider + Buttons + Footer).
+func (r *RichManager) SendStartCard(chatID int64, photo, video, heading, pullQuote, detailsHTML, hintHTML string, markup *gotgbot.InlineKeyboardMarkup) bool {
+	if !r.cfg.RichStart {
+		return false
+	}
+	tryOrder := []bool{false}
+	if video != "" {
+		tryOrder = []bool{true, false}
+	}
+
+	var sent *gotgbot.Message
+	for _, useVid := range tryOrder {
+		var blocks []gotgbot.InputRichBlock
+		var files []*os.File
+		if useVid && video != "" {
+			if f, fh := r.inputFileFromRef(video); f != nil {
+				blocks = append(blocks, gotgbot.InputRichBlockVideo{Video: gotgbot.InputMediaVideo{Media: f}})
+				if fh != nil {
+					files = append(files, fh)
+				}
+			}
+		} else if photo != "" {
+			if f, fh := r.inputFileFromRef(photo); f != nil {
+				blocks = append(blocks, gotgbot.InputRichBlockPhoto{Photo: gotgbot.InputMediaPhoto{Media: f}})
+				if fh != nil {
+					files = append(files, fh)
+				}
+			}
+		}
+		if heading != "" {
+			blocks = append(blocks, gotgbot.InputRichBlockSectionHeading{
+				Text: gotgbot.RichTextString(heading),
+				Size: 2,
+			})
+		}
+		if pullQuote != "" {
+			blocks = append(blocks, gotgbot.InputRichBlockPullQuotation{
+				Text:   gotgbot.RichTextString(pullQuote),
+				Credit: gotgbot.RichTextString(CherryBotName),
+			})
+		}
+		if detailsHTML != "" {
+			blocks = append(blocks, quoteBlocks(detailsHTML, true, r.cfg.RichQuote)...)
+		}
+		if hintHTML != "" {
+			blocks = append(blocks, plainBlocks(hintHTML)...)
+		}
+		blocks = append(blocks, gotgbot.InputRichBlockDivider{})
+		blocks = append(blocks, r.markupToBlocks(markup)...)
+		blocks = append(blocks, cherryFooterBlock())
+
+		m, err := r.sendRich(chatID, gotgbot.InputRichMessage{Blocks: blocks})
+		closeFiles(files)
+		if err == nil {
+			sent = m
+			r.cachePhotoFileID(photo, m)
+			break
+		}
+		slog.Warn("Rich SendStartCard attempt failed", "chat_id", chatID, "video", useVid, "error", err)
+	}
+	return sent != nil
+}
+
 // SendTableCard sends a structured Rich Table message using free Bot API 10.1+ blocks
 // (Photo + Heading + Table + PullQuote + Divider + Buttons + Footer).
 func (r *RichManager) SendTableCard(chatID, placeholderMsgID int64, photo, heading, col1, col2 string, rows []TableRow, quote string, markup *gotgbot.InlineKeyboardMarkup) bool {

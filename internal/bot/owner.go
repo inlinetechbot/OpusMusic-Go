@@ -26,11 +26,11 @@ import (
 var (
 	startReactions = []string{"🎵", "✨", "💎", "🎶", "👑", "🌟", "🎼", "💫", "🎧"}
 	loadingFrames  = []string{
-		"░░░░░░░░░░  <b>ᴄσηηєᴄᴛɪηɢ...</b>",
-		"███░░░░░░░  <b>ʟσᴧᴅɪηɢ ϻσᴅᴜʟєꜱ...</b>",
-		"██████░░░░  <b>ꜱʏηᴄɪηɢ ᴅᴧᴛᴧʙᴧꜱєꜱ...</b>",
-		"█████████░  <b>ᴧʟϻσꜱᴛ ʀєᴧᴅʏ...</b>",
-		"██████████  <b>✦ ᴡєʟᴄσϻє ᴛσ %s ✦</b>",
+		"░░░░░░░░░░  <b>Connecting...</b>",
+		"███░░░░░░░  <b>Loading modules...</b>",
+		"██████░░░░  <b>Syncing audio engine...</b>",
+		"█████████░  <b>Almost ready...</b>",
+		"██████████  <b>✦ Welcome to %s ✦</b>",
 	}
 	bcastMu sync.Mutex
 )
@@ -112,8 +112,27 @@ func (a *App) handleStart(b *gotgbot.Bot, ctx *ext.Context) error {
 
 	sent := false
 	if a.Cfg.RichStart {
-		if _, ok := a.Rich.SendMenu(msg.Chat.Id, img, vid, text, &key, true, true); ok {
-			sent = true
+		if private {
+			userName := msg.From.FirstName
+			if userName == "" {
+				userName = "there"
+			}
+			heading := fmt.Sprintf("Hey %s! 👋 Welcome to %s", userName, b.FirstName)
+			pullQuote := "Fast, crystal-clear music & video streaming right inside your Telegram Voice Chats."
+			details := "<b>✦ Supported Sources:</b> YouTube, Playlists &amp; Direct Media\n" +
+				"<b>✦ Live Controls:</b> Play, Pause, Resume, Skip, Seek &amp; Replay\n" +
+				"<b>✦ Audio Filters:</b> Bass Boost, 8D Audio, Nightcore, Slowed &amp; more\n" +
+				"<b>✦ Smart Playback:</b> AutoPlay, Preloaded Playlists, Loop &amp; Queue\n" +
+				"<b>✦ High Performance:</b> Instant caching with low-latency audio"
+			hint := "🎵 Add me to your group, start a Voice Chat, and type <code>/play song name</code>. Tap <b>Help</b> below to explore all commands."
+			sent = a.Rich.SendStartCard(msg.Chat.Id, img, vid, heading, pullQuote, details, hint, &key)
+		} else {
+			heading := fmt.Sprintf("%s is Active!", b.FirstName)
+			pullQuote := "Ready to stream high-quality music in this group's Voice Chat."
+			details := "<b>1. Make me an Admin with invite permissions</b>\n" +
+				"<b>2. Start a Voice Chat in this group</b>\n" +
+				"<b>3. Send</b> <code>/play [song name]</code> <b>to start streaming</b>"
+			sent = a.Rich.SendStartCard(msg.Chat.Id, img, vid, heading, pullQuote, details, "🎧 Enjoy uninterrupted music!", &key)
 		}
 	}
 	if !sent && vid != "" {
