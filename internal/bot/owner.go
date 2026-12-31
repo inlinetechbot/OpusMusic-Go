@@ -89,22 +89,19 @@ func (a *App) handleStart(b *gotgbot.Bot, ctx *ext.Context) error {
 			if userName == "" {
 				userName = "there"
 			}
-			heading := fmt.Sprintf("Hey %s! 👋 Welcome to %s", userName, b.FirstName)
-			pullQuote := "Fast, crystal-clear music & video streaming right inside your Telegram Voice Chats."
-			details := "<b>✦ Supported Sources:</b> YouTube, Playlists &amp; Direct Media\n" +
-				"<b>✦ Live Controls:</b> Play, Pause, Resume, Skip, Seek &amp; Replay\n" +
-				"<b>✦ Audio Filters:</b> Bass Boost, 8D Audio, Nightcore, Slowed &amp; more\n" +
-				"<b>✦ Smart Playback:</b> AutoPlay, Preloaded Playlists, Loop &amp; Queue\n" +
-				"<b>✦ High Performance:</b> Instant caching with low-latency audio"
-			hint := "🎵 Add me to your group, start a Voice Chat, and type <code>/play song name</code>. Tap <b>Help</b> below to explore all commands."
-			sent = a.Rich.SendStartCard(msg.Chat.Id, img, vid, heading, pullQuote, details, hint, &key)
+			heading := fmt.Sprintf("🎵 %s", b.FirstName)
+			pullQuote := fmt.Sprintf("Hey %s! Stream crystal-clear music & video in Telegram Voice Chats.", userName)
+			bullets := []string{
+				"<b>Play:</b> <code>/play song</code> or <code>/vplay video</code>",
+				"<b>Controls:</b> Pause, Skip, Seek, Loop &amp; AutoPlay",
+				"<b>Mixes:</b> Preloaded Playlists &amp; Instant Queue",
+			}
+			hint := "Add me to a group, start a Voice Chat &amp; send <code>/play</code>."
+			sent = a.Rich.SendStartCard(msg.Chat.Id, img, vid, heading, pullQuote, bullets, "✨ Quick Guide", hint, &key)
 		} else {
-			heading := fmt.Sprintf("%s is Active!", b.FirstName)
-			pullQuote := "Ready to stream high-quality music in this group's Voice Chat."
-			details := "<b>1. Make me an Admin with invite permissions</b>\n" +
-				"<b>2. Start a Voice Chat in this group</b>\n" +
-				"<b>3. Send</b> <code>/play [song name]</code> <b>to start streaming</b>"
-			sent = a.Rich.SendStartCard(msg.Chat.Id, img, vid, heading, pullQuote, details, "🎧 Enjoy uninterrupted music!", &key)
+			heading := fmt.Sprintf("🎶 %s is Ready", b.FirstName)
+			pullQuote := "Start a Voice Chat and type /play [song] to stream."
+			sent = a.Rich.SendStartCard(msg.Chat.Id, img, vid, heading, pullQuote, nil, "", "", &key)
 		}
 	}
 	if !sent && vid != "" {
@@ -160,7 +157,7 @@ func (a *App) handleHelp(b *gotgbot.Bot, ctx *ext.Context) error {
 		return nil
 	}
 	mk := ui.HelpMarkup(l, false, 1)
-	if _, sentOK := a.Rich.SendMenu(msg.Chat.Id, "", "", l["help_menu"], &mk, a.Cfg.RichHelp, false); sentOK {
+	if _, sentOK := a.Rich.SendTitledMenu(msg.Chat.Id, "", "", "📚 Command Center", l["help_menu"], &mk, a.Cfg.RichHelp, false); sentOK {
 		return nil
 	}
 	_, _ = msg.Reply(b, l["help_menu"], &gotgbot.SendMessageOpts{ParseMode: "HTML", ReplyMarkup: mk})

@@ -27,35 +27,6 @@ const (
 type StreamEndHandler func(chatID int64)
 type CallDroppedHandler func(chatID int64)
 
-type FilterPreset struct {
-	Key       string
-	Label     string
-	ShortName string
-	FFmpegArg string
-}
-
-var FilterPresets = []FilterPreset{
-	{Key: "normal", Label: "🎛 Normal (Off)", ShortName: "Normal", FFmpegArg: ""},
-	{Key: "bassboost", Label: "🔊 Bass Boost", ShortName: "Bass Boost", FFmpegArg: "bass=g=8:f=110:w=0.6"},
-	{Key: "8d", Label: "🎧 8D Audio", ShortName: "8D Audio", FFmpegArg: "apulsator=hz=0.125"},
-	{Key: "nightcore", Label: "⚡ Nightcore", ShortName: "Nightcore", FFmpegArg: "aresample=48000,asetrate=48000*1.25,aresample=48000"},
-	{Key: "slowed", Label: "🌙 Slowed + Reverb", ShortName: "Slowed", FFmpegArg: "aresample=48000,asetrate=48000*0.85,aresample=48000,aecho=0.8:0.88:60:0.4"},
-	{Key: "vaporwave", Label: "🌊 Vaporwave", ShortName: "Vaporwave", FFmpegArg: "aresample=48000,asetrate=48000*0.8,aresample=48000"},
-	{Key: "treble", Label: "✨ Treble Boost", ShortName: "Treble", FFmpegArg: "treble=g=6:f=3000:w=0.5"},
-	{Key: "karaoke", Label: "🎤 Karaoke", ShortName: "Karaoke", FFmpegArg: "stereotools=mlev=0.015625"},
-	{Key: "loud", Label: "🔥 Super Loud", ShortName: "Super Loud", FFmpegArg: "acompressor=threshold=-12dB:ratio=4:makeup=6dB,bass=g=5:f=100"},
-}
-
-func FindFilter(key string) (FilterPreset, bool) {
-	key = strings.ToLower(strings.TrimSpace(key))
-	for _, f := range FilterPresets {
-		if f.Key == key {
-			return f, true
-		}
-	}
-	return FilterPreset{}, false
-}
-
 type Manager struct {
 	cfg        *config.Config
 	db         *db.Database
@@ -69,7 +40,6 @@ type Manager struct {
 	switching     map[int64]bool
 	switchSeq     map[int64]uint64
 	streamStarted map[int64]time.Time
-	filters       map[int64]string
 }
 
 func NewManager(cfg *config.Config, database *db.Database, q *queue.Manager) *Manager {
@@ -81,7 +51,6 @@ func NewManager(cfg *config.Config, database *db.Database, q *queue.Manager) *Ma
 		switching:     make(map[int64]bool),
 		switchSeq:     make(map[int64]uint64),
 		streamStarted: make(map[int64]time.Time),
-		filters:       make(map[int64]string),
 	}
 }
 
@@ -108,26 +77,6 @@ func (m *Manager) SetCallDroppedHandler(fn CallDroppedHandler) {
 	m.onCallDropped = fn
 }
 
-func (m *Manager) GetFilter(chatID int64) string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	f := m.filters[chatID]
-	if f == "" {
-		return "normal"
-	}
-	return f
-}
-
-func (m *Manager) SetFilter(chatID int64, key string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if key == "" || key == "normal" {
-		delete(m.filters, chatID)
-	} else {
-		m.filters[chatID] = key
-	}
-}
-
 func (m *Manager) InvalidateGroupCall(chatID int64) {
 	for _, acc := range m.assistants {
 		acc.mu.Lock()
@@ -144,7 +93,6 @@ func (m *Manager) markCallDropped(acc *Assistant, chatID int64) {
 
 	m.mu.Lock()
 	delete(m.streamStarted, chatID)
-	delete(m.filters, chatID)
 	fn := m.onCallDropped
 	m.mu.Unlock()
 
@@ -358,7 +306,7 @@ func (m *Manager) registerBindings(acc *Assistant) {
 	})
 }
 
-func buildMediaDesc(filePath string, video bool, seekSec int, filterKey string) ntgcalls.MediaDescription {
+func buildMediaDesc(filePath string, video bool, seekSec int) ntgcalls.MediaDescription {
 	seekArg := ""
 	if seekSec > 1 {
 		seekArg = fmt.Sprintf("-ss %d ", seekSec)
@@ -370,14 +318,10 @@ func buildMediaDesc(filePath string, video bool, seekSec int, filterKey string) 
 	} else if abs, err := filepath.Abs(filePath); err == nil {
 		filePath = abs
 	}
-	afArg := ""
-	if preset, ok := FindFilter(filterKey); ok && preset.FFmpegArg != "" {
-		afArg = fmt.Sprintf("-af %q ", preset.FFmpegArg)
-	}
 
 	audioCmd := fmt.Sprintf(
-		"ffmpeg -nostdin %s%s-i %q -vn -sn -dn %s-f s16le -ac 2 -ar 48000 -v quiet pipe:1",
-		streamFlags, seekArg, filePath, afArg,
+		"ffmpeg -nostdin %s%s-i %q -vn -sn -dn -f s16le -ac 2 -ar 48000 -v quiet pipe:1",
+		streamFlags, seekArg, filePath,
 	)
 	desc := ntgcalls.MediaDescription{
 		Microphone: &ntgcalls.AudioDescription{
@@ -488,7 +432,6 @@ func (m *Manager) PlayStream(ctx context.Context, chatID int64, filePath string,
 	m.switching[chatID] = true
 	m.switchSeq[chatID]++
 	mySeq := m.switchSeq[chatID]
-	filterKey := m.filters[chatID]
 	m.mu.Unlock()
 
 	defer func() {
@@ -502,7 +445,7 @@ func (m *Manager) PlayStream(ctx context.Context, chatID int64, filePath string,
 		}(chatID, mySeq)
 	}()
 
-	desc := buildMediaDesc(filePath, video, seekSec, filterKey)
+	desc := buildMediaDesc(filePath, video, seekSec)
 	active, err := acc.Binding.Calls()
 	if err == nil {
 		if _, ok := active[chatID]; ok {
@@ -672,7 +615,6 @@ func (m *Manager) Stop(ctx context.Context, chatID int64) {
 	m.switchSeq[chatID]++
 	seq := m.switchSeq[chatID]
 	delete(m.streamStarted, chatID)
-	delete(m.filters, chatID)
 	m.mu.Unlock()
 
 	oldQueue := m.queue.Clear(chatID)

@@ -100,8 +100,6 @@ func NewApp(
 	}
 	app.Rich = ui.NewRich(cfg, b, func(chatID int64) bool {
 		return app.DB.IsAutoPlay(context.Background(), chatID)
-	}, func(chatID int64) string {
-		return cm.GetFilter(chatID)
 	})
 	cm.SetStreamEndHandler(func(chatID int64) {
 		app.onStreamEnded(chatID)
@@ -128,7 +126,6 @@ func (a *App) RegisterHandlers(d *ext.Dispatcher) {
 	regCmds([]string{"seek", "seekback"}, a.handleSeek)
 	regCmds([]string{"loop"}, a.handleLoop)
 	regCmds([]string{"queue", "playing"}, a.handleQueue)
-	regCmds([]string{"filter", "filters"}, a.handleFilters)
 
 	// Automation & Playlists
 	regCmds([]string{"autoplay", "ap"}, a.handleAutoplay)
@@ -166,7 +163,6 @@ func (a *App) RegisterHandlers(d *ext.Dispatcher) {
 	d.AddHandler(handlers.NewCallback(callbackquery.Equal("source_menu"), a.cbSourceMenu))
 	d.AddHandler(handlers.NewCallback(callbackquery.Equal("source_back"), a.cbSourceBack))
 	d.AddHandler(handlers.NewCallback(callbackquery.Prefix("preload "), a.cbPreload))
-	d.AddHandler(handlers.NewCallback(callbackquery.Prefix("filters "), a.cbFilters))
 	d.AddHandler(handlers.NewCallback(callbackquery.Prefix("welcome_toggle "), a.cbWelcomeToggle))
 	d.AddHandler(handlers.NewCallback(callbackquery.Prefix("jreq "), a.cbJoinRequest))
 
@@ -222,10 +218,15 @@ func (a *App) playMediaLocked(ctx context.Context, chatID, msgID int64, item *qu
 		switch {
 		case strings.Contains(errMsg, "NO_ACTIVE_CALL") || strings.Contains(errMsg, "GROUPCALL_INVALID"):
 			a.stopChatLocked(ctx, chatID)
-			a.editText(chatID, msgID, l["error_no_call"], nil)
+			if _, ok := a.Rich.SendStatusCard(chatID, msgID, "🎙 Voice Chat Required", l["error_no_call"], nil); !ok {
+				a.editText(chatID, msgID, l["error_no_call"], nil)
+			}
 		case strings.Contains(errMsg, "GROUPCALL_FORBIDDEN") || strings.Contains(errMsg, "GROUPCALL_ANONYMOUS_FORBIDDEN"):
 			a.stopChatLocked(ctx, chatID)
-			a.editText(chatID, msgID, "❌ <b>Assistant cannot join this Voice Chat.</b>\n\nPlease make sure the assistant is in the group, not banned from the Voice Chat, and allowed to speak.", nil)
+			permMsg := "❌ <b>Assistant cannot join this Voice Chat.</b>\n\nPlease make sure the assistant is in the group, not banned from the Voice Chat, and allowed to speak."
+			if _, ok := a.Rich.SendStatusCard(chatID, msgID, "🚫 Permission Error", permMsg, nil); !ok {
+				a.editText(chatID, msgID, permMsg, nil)
+			}
 		default:
 			// If more tracks are queued or preload is active, skip this bad track instead of leaving VC.
 			if a.Queue.PeekNext(chatID) != nil || a.isPreloadActive(chatID) {
@@ -233,7 +234,9 @@ func (a *App) playMediaLocked(ctx context.Context, chatID, msgID int64, item *qu
 				a.playNextLocked(ctx, chatID)
 			} else {
 				a.stopChatLocked(ctx, chatID)
-				a.editText(chatID, msgID, l["error_tg_server"], nil)
+				if _, ok := a.Rich.SendStatusCard(chatID, msgID, "⚠️ Stream Error", l["error_tg_server"], nil); !ok {
+					a.editText(chatID, msgID, l["error_tg_server"], nil)
+				}
 			}
 		}
 		return err

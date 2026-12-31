@@ -133,7 +133,7 @@ func (a *App) handleLang(b *gotgbot.Bot, ctx *ext.Context) error {
 	}
 	cur := a.DB.GetLang(bg, msg.Chat.Id)
 	kb := ui.LangMarkup(a.Lang, cur)
-	if _, sentOK := a.Rich.SendMenu(msg.Chat.Id, "", "", l["lang_choose"], &kb, true, false); sentOK {
+	if _, sentOK := a.Rich.SendTitledMenu(msg.Chat.Id, "", "", "🌐 Language Settings", l["lang_choose"], &kb, true, false); sentOK {
 		return nil
 	}
 	_, _ = msg.Reply(b, l["lang_choose"], &gotgbot.SendMessageOpts{ParseMode: "HTML", ReplyMarkup: kb})
@@ -151,7 +151,11 @@ func (a *App) handleSettings(b *gotgbot.Bot, ctx *ext.Context) error {
 		return nil
 	}
 	kb := ui.SettingsMarkup(l, a.DB.GetPlayMode(msg.Chat.Id), a.DB.GetCmdDelete(msg.Chat.Id), a.DB.GetLang(bg, msg.Chat.Id))
-	_, _ = msg.Reply(b, lang.Fmt(l["start_settings"], html.EscapeString(msg.Chat.Title)), &gotgbot.SendMessageOpts{
+	txt := lang.Fmt(l["start_settings"], html.EscapeString(msg.Chat.Title))
+	if _, sentOK := a.Rich.SendTitledMenu(msg.Chat.Id, "", "", "⚙ Chat Settings", txt, &kb, true, false); sentOK {
+		return nil
+	}
+	_, _ = msg.Reply(b, txt, &gotgbot.SendMessageOpts{
 		ParseMode:   "HTML",
 		ReplyMarkup: kb,
 	})

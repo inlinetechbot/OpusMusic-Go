@@ -39,7 +39,11 @@ func (a *App) handlePause(b *gotgbot.Bot, ctx *ext.Context) error {
 	_, _ = a.Calls.Pause(bg, msg.Chat.Id)
 	a.Rich.UpdatePlayer(msg.Chat.Id, 0, nil, "", nil, 0, false, 0, true)
 	kb := ui.Controls(msg.Chat.Id, "", "", false, a.DB.IsAutoPlay(bg, msg.Chat.Id))
-	_, _ = msg.Reply(b, lang.Fmt(l["play_paused"], mentionHTML(msg.From)), &gotgbot.SendMessageOpts{
+	pausedTxt := lang.Fmt(l["play_paused"], mentionHTML(msg.From))
+	if _, sentOK := a.Rich.SendStatusCard(msg.Chat.Id, 0, "⏸ Paused", pausedTxt, &kb); sentOK {
+		return nil
+	}
+	_, _ = msg.Reply(b, pausedTxt, &gotgbot.SendMessageOpts{
 		ParseMode:   "HTML",
 		ReplyMarkup: kb,
 	})
@@ -72,7 +76,11 @@ func (a *App) handleResume(b *gotgbot.Bot, ctx *ext.Context) error {
 	_, _ = a.Calls.Resume(bg, msg.Chat.Id)
 	a.Rich.UpdatePlayer(msg.Chat.Id, 0, nil, "", nil, 0, false, 0, true)
 	kb := ui.Controls(msg.Chat.Id, "", "", false, a.DB.IsAutoPlay(bg, msg.Chat.Id))
-	_, _ = msg.Reply(b, lang.Fmt(l["play_resumed"], mentionHTML(msg.From)), &gotgbot.SendMessageOpts{
+	resumedTxt := lang.Fmt(l["play_resumed"], mentionHTML(msg.From))
+	if _, sentOK := a.Rich.SendStatusCard(msg.Chat.Id, 0, "▶ Resumed", resumedTxt, &kb); sentOK {
+		return nil
+	}
+	_, _ = msg.Reply(b, resumedTxt, &gotgbot.SendMessageOpts{
 		ParseMode:   "HTML",
 		ReplyMarkup: kb,
 	})
@@ -99,7 +107,11 @@ func (a *App) handleSkip(b *gotgbot.Bot, ctx *ext.Context) error {
 	}
 
 	a.PlayNext(bg, msg.Chat.Id)
-	_, _ = msg.Reply(b, lang.Fmt(l["play_skipped"], mentionHTML(msg.From)), &gotgbot.SendMessageOpts{ParseMode: "HTML"})
+	skipTxt := lang.Fmt(l["play_skipped"], mentionHTML(msg.From))
+	if _, sentOK := a.Rich.SendStatusCard(msg.Chat.Id, 0, "⏭ Skipped", skipTxt, nil); sentOK {
+		return nil
+	}
+	_, _ = msg.Reply(b, skipTxt, &gotgbot.SendMessageOpts{ParseMode: "HTML"})
 	return nil
 }
 
@@ -126,7 +138,11 @@ func (a *App) handleStop(b *gotgbot.Bot, ctx *ext.Context) error {
 		_, _ = msg.Reply(b, l["not_playing"], &gotgbot.SendMessageOpts{ParseMode: "HTML"})
 		return nil
 	}
-	_, _ = msg.Reply(b, lang.Fmt(l["play_stopped"], mentionHTML(msg.From)), &gotgbot.SendMessageOpts{ParseMode: "HTML"})
+	stopTxt := lang.Fmt(l["play_stopped"], mentionHTML(msg.From))
+	if _, sentOK := a.Rich.SendStatusCard(msg.Chat.Id, 0, "⏹ Stopped", stopTxt, nil); sentOK {
+		return nil
+	}
+	_, _ = msg.Reply(b, stopTxt, &gotgbot.SendMessageOpts{ParseMode: "HTML"})
 	return nil
 }
 
@@ -296,8 +312,11 @@ func (a *App) handleQueue(b *gotgbot.Bot, ctx *ext.Context) error {
 	if playing {
 		lbl = l["playing"]
 	}
-	kb := ui.QueueMarkup(msg.Chat.Id, lbl, playing)
 	thumbRef := a.Thumb.Get(bg, curr)
+	if a.Rich.SendQueueCard(msg.Chat.Id, reply.MessageId, thumbRef, curr, items, playing, l) {
+		return nil
+	}
+	kb := ui.QueueMarkup(msg.Chat.Id, lbl, playing)
 	if thumbRef != "" {
 		if sent := a.replaceWithPhoto(msg.Chat.Id, reply.MessageId, thumbRef, sb.String(), kb); sent != nil {
 			return nil
@@ -408,7 +427,10 @@ func (a *App) cbControls(b *gotgbot.Bot, ctx *ext.Context) error {
 	case "skip":
 		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"]})
 		a.PlayNext(bg, targetChat)
-		_, _ = b.SendMessage(chatID, lang.Fmt(l["play_skipped"], userMention), &gotgbot.SendMessageOpts{ParseMode: "HTML"})
+		skipTxt := lang.Fmt(l["play_skipped"], userMention)
+		if _, sentOK := a.Rich.SendStatusCard(chatID, 0, "⏭ Skipped", skipTxt, nil); !sentOK {
+			_, _ = b.SendMessage(chatID, skipTxt, &gotgbot.SendMessageOpts{ParseMode: "HTML"})
+		}
 		_, _ = b.DeleteMessage(chatID, msgID, nil)
 
 	case "force":
@@ -447,7 +469,10 @@ func (a *App) cbControls(b *gotgbot.Bot, ctx *ext.Context) error {
 			cur.User = userMention
 		}
 		a.Replay(bg, targetChat)
-		_, _ = b.SendMessage(chatID, lang.Fmt(l["play_replayed"], userMention), &gotgbot.SendMessageOpts{ParseMode: "HTML"})
+		replayTxt := lang.Fmt(l["play_replayed"], userMention)
+		if _, sentOK := a.Rich.SendStatusCard(chatID, 0, "🔁 Replayed", replayTxt, nil); !sentOK {
+			_, _ = b.SendMessage(chatID, replayTxt, &gotgbot.SendMessageOpts{ParseMode: "HTML"})
+		}
 		_, _ = b.DeleteMessage(chatID, msgID, nil)
 
 	case "autoplay":
@@ -473,7 +498,10 @@ func (a *App) cbControls(b *gotgbot.Bot, ctx *ext.Context) error {
 	case "stop":
 		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"]})
 		a.StopChat(bg, targetChat)
-		_, _ = b.SendMessage(chatID, lang.Fmt(l["play_stopped"], userMention), &gotgbot.SendMessageOpts{ParseMode: "HTML"})
+		stopTxt := lang.Fmt(l["play_stopped"], userMention)
+		if _, sentOK := a.Rich.SendStatusCard(chatID, 0, "⏹ Stopped", stopTxt, nil); !sentOK {
+			_, _ = b.SendMessage(chatID, stopTxt, &gotgbot.SendMessageOpts{ParseMode: "HTML"})
+		}
 		_, _ = b.DeleteMessage(chatID, msgID, nil)
 	}
 	return nil
@@ -494,7 +522,7 @@ func (a *App) cbHelp(b *gotgbot.Bot, ctx *ext.Context) error {
 		if chat.Type == "private" {
 			_, _ = cq.Answer(b, nil)
 			mk := ui.HelpMarkup(l, false, 1)
-			if _, sentOK := a.Rich.SendMenu(chat.Id, "", "", l["help_menu"], &mk, a.Cfg.RichHelp, false); sentOK {
+			if _, sentOK := a.Rich.SendTitledMenu(chat.Id, "", "", "📚 Command Center", l["help_menu"], &mk, a.Cfg.RichHelp, false); sentOK {
 				return nil
 			}
 			_, _ = b.SendMessage(chat.Id, l["help_menu"], &gotgbot.SendMessageOpts{ParseMode: "HTML", ReplyMarkup: mk})
@@ -511,6 +539,7 @@ func (a *App) cbHelp(b *gotgbot.Bot, ctx *ext.Context) error {
 	}
 
 	var text string
+	title := "📚 Command Center"
 	var mk gotgbot.InlineKeyboardMarkup
 	if args[1] == "back" || args[1] == "page" {
 		page := 1
@@ -532,10 +561,11 @@ func (a *App) cbHelp(b *gotgbot.Bot, ctx *ext.Context) error {
 		if text == "" {
 			text = l["help_menu"]
 		}
+		title = "📖 " + strings.ToUpper(args[1])
 		mk = ui.HelpMarkup(l, true, page)
 	}
 
-	if a.Rich.EditMenu(chat.Id, msgID, &mk, &text) {
+	if a.Rich.EditTitledMenu(chat.Id, msgID, &mk, &title, &text) {
 		return nil
 	}
 	a.editText(chat.Id, msgID, text, &mk)
@@ -576,6 +606,9 @@ func (a *App) cbSettings(b *gotgbot.Bot, ctx *ext.Context) error {
 	}
 
 	kb := ui.SettingsMarkup(l, adminOnly, cmdDelete, language)
+	if a.Rich.EditMenu(chatID, msgID, &kb, nil) {
+		return nil
+	}
 	_, _, _ = b.EditMessageReplyMarkup(&gotgbot.EditMessageReplyMarkupOpts{
 		ChatId:      chatID,
 		MessageId:   msgID,
