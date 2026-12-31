@@ -25,7 +25,7 @@ const (
 	defaultThumbURL         = "https://te.legra.ph/file/3e40a408286d4eda24191.jpg"
 	defaultPingImg          = "https://files.catbox.moe/1pd1yz.png"
 	defaultAPIRace          = 3
-	defaultAPITotalTimeout  = 45
+	defaultAPITotalTimeout  = 60
 	defaultUseAPI           = true
 	defaultRichStart        = true
 	defaultRichHelp         = true
@@ -81,6 +81,11 @@ type Config struct {
 func Load() (*Config, error) {
 	_ = godotenv.Load()
 
+	opusDLURL := strings.TrimRight(strings.TrimSpace(os.Getenv("OPUSDL_URL")), "/")
+	if opusDLURL != "" && !strings.HasPrefix(opusDLURL, "http://") && !strings.HasPrefix(opusDLURL, "https://") {
+		opusDLURL = "https://" + opusDLURL
+	}
+
 	cfg := &Config{
 		// Sensitive environment variables
 		APIID:     int32(envInt("API_ID", 0)),
@@ -93,7 +98,7 @@ func Load() (*Config, error) {
 		Session2:  strings.TrimSpace(os.Getenv("SESSION2")),
 		Session3:  strings.TrimSpace(os.Getenv("SESSION3")),
 		CacheID:   envInt64("CACHE_ID", 0),
-		OpusDLURL: strings.TrimRight(strings.TrimSpace(os.Getenv("OPUSDL_URL")), "/"),
+		OpusDLURL: opusDLURL,
 
 		// Non-sensitive defaults (configured here; env overrides still respected if set)
 		DurationLimit:   envInt("DURATION_LIMIT", defaultDurationLimitMin) * 60,
@@ -128,7 +133,11 @@ func Load() (*Config, error) {
 		}
 	}
 	seenKeys := make(map[string]struct{})
-	for _, k := range strings.Split(os.Getenv("OPUSDL_KEY"), ",") {
+	rawKeys := strings.TrimSpace(os.Getenv("OPUSDL_KEY"))
+	if rawKeys == "" {
+		rawKeys = strings.TrimSpace(os.Getenv("OPUSDL_KEYS"))
+	}
+	for _, k := range strings.FieldsFunc(rawKeys, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\t' }) {
 		k = strings.TrimSpace(k)
 		if k != "" {
 			if _, ok := seenKeys[k]; !ok {

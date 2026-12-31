@@ -1,7 +1,9 @@
 package youtube
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -83,7 +85,7 @@ type cachedSearch struct {
 func New(cfg *config.Config, database *db.Database, bot *gotgbot.Bot) *Client {
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
-			Timeout:   8 * time.Second,
+			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		MaxIdleConns:        100,
@@ -104,16 +106,27 @@ func New(cfg *config.Config, database *db.Database, bot *gotgbot.Bot) *Client {
 	}
 
 	if cfg.OpusDLURL != "" {
-		for i, k := range cfg.OpusDLKeys {
+		if len(cfg.OpusDLKeys) > 0 {
+			for i, k := range cfg.OpusDLKeys {
+				c.apis = append(c.apis, apiEndpoint{
+					baseURL: cfg.OpusDLURL,
+					key:     k,
+					index:   i + 1,
+				})
+			}
+		} else {
 			c.apis = append(c.apis, apiEndpoint{
 				baseURL: cfg.OpusDLURL,
-				key:     k,
-				index:   i + 1,
+				index:   1,
 			})
 		}
 	}
-	if len(c.apis) == 0 {
-		slog.Warn("OPUSDL_URL / OPUSDL_KEY not set; yt-dlp fallback only")
+	if !cfg.UseAPI {
+		slog.Warn("OPUSDL API disabled via USE_API=false; yt-dlp fallback only")
+	} else if len(c.apis) == 0 {
+		slog.Warn("OPUSDL_URL not set; yt-dlp fallback only")
+	} else {
+		slog.Info("OPUSDL API ready", "url", cfg.OpusDLURL, "slots", len(c.apis), "race", cfg.APIRace, "timeout_sec", cfg.APITotalTimeout)
 	}
 	_ = os.MkdirAll(DownloadDir, 0o755)
 	_ = os.MkdirAll(CookieDir, 0o755)
@@ -220,10 +233,24 @@ func isNetscapeCookie(path string) bool {
 		return false
 	}
 	defer f.Close()
-	buf := make([]byte, 32)
+	buf := make([]byte, 512)
 	n, _ := f.Read(buf)
-	head := string(buf[:n])
-	return strings.HasPrefix(head, "# Netscape") || strings.HasPrefix(head, "# HTTP Cookie")
+	head := strings.TrimPrefix(string(buf[:n]), "\xef\xbb\xbf")
+	head = strings.TrimLeft(head, " \t\r\n")
+	if strings.HasPrefix(head, "# Netscape") || strings.HasPrefix(head, "# HTTP Cookie") {
+		return true
+	}
+	for _, ln := range strings.Split(head, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" || strings.HasPrefix(ln, "#") {
+			continue
+		}
+		if strings.Count(ln, "\t") >= 6 {
+			return true
+		}
+		break
+	}
+	return false
 }
 
 func LooksLikeMedia(path string) bool {
@@ -397,6 +424,7 @@ func (c *Client) markSuccess(api apiEndpoint) {
 }
 
 func (c *Client) apiDownload(ctx context.Context, videoID string, video bool) string {
+	startTime := time.Now()
 	var available []apiEndpoint
 	for _, api := range c.apis {
 		if !c.isBlocked(api) {
@@ -404,6 +432,7 @@ func (c *Client) apiDownload(ctx context.Context, videoID string, video bool) st
 		}
 	}
 	if len(available) == 0 {
+		slog.Warn("All OPUSDL API slots temporarily blocked, falling back to yt-dlp", "id", videoID, "slots", len(c.apis))
 		return ""
 	}
 
@@ -456,6 +485,7 @@ func (c *Client) apiDownload(ctx context.Context, videoID string, video bool) st
 	winner, ok := <-winCh
 	cancel() // immediately cancel losing API downloads
 	if !ok || winner.tmpPath == "" {
+		slog.Warn("OPUSDL API race failed, falling back to yt-dlp", "id", videoID, "video", video, "elapsed", time.Since(startTime).Round(time.Millisecond))
 		return ""
 	}
 
@@ -470,6 +500,51 @@ func (c *Client) apiDownload(ctx context.Context, videoID string, video bool) st
 		}
 	}
 	return finalPath
+}
+
+func extractMediaURLFromJSON(raw []byte) string {
+	var top map[string]any
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return ""
+	}
+	pick := func(m map[string]any) string {
+		for _, k := range []string{"url", "download_url", "downloadUrl", "link", "stream_url", "streamUrl", "audio_url", "video_url"} {
+			if s, ok := m[k].(string); ok && (strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")) {
+				return s
+			}
+		}
+		return ""
+	}
+	if u := pick(top); u != "" {
+		return u
+	}
+	for _, nested := range []string{"data", "result"} {
+		if sub, ok := top[nested].(map[string]any); ok {
+			if u := pick(sub); u != "" {
+				return u
+			}
+		}
+	}
+	return ""
+}
+
+func (c *Client) downloadMediaBodyToFile(body io.Reader, tmp string) (int64, error) {
+	f, err := os.Create(tmp)
+	if err != nil {
+		return 0, err
+	}
+	buf := make([]byte, 128*1024)
+	n, copyErr := io.CopyBuffer(f, body, buf)
+	closeErr := f.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmp)
+		return n, copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmp)
+		return n, closeErr
+	}
+	return n, nil
 }
 
 func (c *Client) trySingleAPI(ctx context.Context, api apiEndpoint, videoID string, video bool, ext string, slot int) string {
@@ -492,6 +567,7 @@ func (c *Client) trySingleAPI(ctx context.Context, api apiEndpoint, videoID stri
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		if ctx.Err() == nil {
+			slog.Warn("OPUSDL API request error", "slot", api.index, "id", videoID, "error", err)
 			c.markFail(api, BlockDuration, false)
 		}
 		return ""
@@ -499,6 +575,8 @@ func (c *Client) trySingleAPI(ctx context.Context, api apiEndpoint, videoID stri
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		snipRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		slog.Warn("OPUSDL API bad status", "slot", api.index, "id", videoID, "status", resp.StatusCode, "body", strings.TrimSpace(string(snipRaw)))
 		if resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 429 {
 			c.markFail(api, QuotaBlockDuration, true)
 		} else {
@@ -507,26 +585,86 @@ func (c *Client) trySingleAPI(ctx context.Context, api apiEndpoint, videoID stri
 		return ""
 	}
 
-	f, err := os.Create(tmp)
-	if err != nil {
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "application/json") {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+		if err != nil {
+			if ctx.Err() == nil {
+				c.markFail(api, BlockDuration, false)
+			}
+			return ""
+		}
+		if mediaURL := extractMediaURLFromJSON(raw); mediaURL != "" {
+			req2, err2 := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
+			if err2 == nil {
+				resp2, err2 := c.httpClient.Do(req2)
+				if err2 == nil {
+					defer resp2.Body.Close()
+					if resp2.StatusCode == http.StatusOK {
+						if _, err3 := c.downloadMediaBodyToFile(resp2.Body, tmp); err3 == nil && LooksLikeMedia(tmp) {
+							c.markSuccess(api)
+							return tmp
+						}
+					}
+				}
+			}
+		}
+		_ = os.Remove(tmp)
+		slog.Warn("OPUSDL API returned non-media JSON", "slot", api.index, "id", videoID, "body", strings.TrimSpace(string(raw[:min(len(raw), 200)])))
+		c.markFail(api, BlockDuration, false)
 		return ""
 	}
-	buf := make([]byte, 128*1024)
-	_, copyErr := io.CopyBuffer(f, resp.Body, buf)
-	closeErr := f.Close()
-	if copyErr != nil || closeErr != nil {
-		_ = os.Remove(tmp)
+
+	// Peek initial bytes in case server sent JSON without application/json Content-Type.
+	head := make([]byte, 512)
+	hn, readErr := io.ReadFull(resp.Body, head)
+	if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
 		if ctx.Err() == nil {
+			slog.Warn("OPUSDL API read error", "slot", api.index, "id", videoID, "error", readErr)
+			c.markFail(api, BlockDuration, false)
+		}
+		return ""
+	}
+	head = head[:hn]
+	trimmed := bytes.TrimSpace(head)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		rest, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+		full := append(head, rest...)
+		if mediaURL := extractMediaURLFromJSON(full); mediaURL != "" {
+			req2, err2 := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
+			if err2 == nil {
+				resp2, err2 := c.httpClient.Do(req2)
+				if err2 == nil {
+					defer resp2.Body.Close()
+					if resp2.StatusCode == http.StatusOK {
+						if _, err3 := c.downloadMediaBodyToFile(resp2.Body, tmp); err3 == nil && LooksLikeMedia(tmp) {
+							c.markSuccess(api)
+							return tmp
+						}
+					}
+				}
+			}
+		}
+		_ = os.Remove(tmp)
+		slog.Warn("OPUSDL API returned JSON error", "slot", api.index, "id", videoID, "body", strings.TrimSpace(string(full[:min(len(full), 200)])))
+		c.markFail(api, BlockDuration, false)
+		return ""
+	}
+
+	if _, err := c.downloadMediaBodyToFile(io.MultiReader(bytes.NewReader(head), resp.Body), tmp); err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("OPUSDL API write error", "slot", api.index, "id", videoID, "error", err)
 			c.markFail(api, BlockDuration, false)
 		}
 		return ""
 	}
 
-	if ValidateMediaFile(tmp) {
+	if LooksLikeMedia(tmp) {
 		c.markSuccess(api)
 		return tmp
 	}
 	_ = os.Remove(tmp)
+	slog.Warn("OPUSDL API returned invalid/small media", "slot", api.index, "id", videoID, "content_type", ct)
 	c.markFail(api, BlockDuration, false)
 	return ""
 }
@@ -573,6 +711,8 @@ func (c *Client) ytdlpRun(ctx context.Context, videoID string, video bool, cooki
 	}
 	if cookie != "" {
 		args = append(args, "--cookies", cookie)
+	} else {
+		args = append(args, "--extractor-args", "youtube:player_client=android_vr,ios,android")
 	}
 	args = append(args, "--no-cache-dir", c.baseURL+videoID)
 
