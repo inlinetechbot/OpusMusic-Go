@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -36,7 +37,7 @@ var (
 	preloadPage1 = []preloadEntry{
 		{"𝐎𝗐𝗇𝖾𝗋 𝐏𝗅𝖺𝗒𝗅𝗂𝗌𝗍", "owner_playlist"},
 		{"𝐎𝗐𝗇𝖾𝗋 𝐏𝗅𝖺𝗒𝗅𝗂𝗌𝗍 2", "owner_playlist_2"},
-		{"𝐄𝗇𝗀𝗅𝗂𝗌 𝐒𝗈𝗇𝗀𝗌", "english"},
+		{"𝐄𝗇𝗀𝗅𝗂𝗌𝗁 𝐒𝗈𝗇𝗀𝗌", "english"},
 		{"𝐁𝗈𝗅𝗅𝗒𝗐𝗈𝗈𝖽 𝐇𝗂𝗍𝗌", "bollywood_hits"},
 		{"90 𝐇𝗂𝗍𝗌", "hits_90s"},
 		{"𝐏𝖺𝗋𝗍𝗒 𝐒𝗈𝗇𝗀𝗌", "party_songs"},
@@ -158,14 +159,37 @@ func (a *App) stopPreload(chatID int64) {
 		if st.Cancel != nil {
 			st.Cancel()
 		}
-		if st.Next != nil && st.Next.FilePath != "" {
-			calls.ScheduleCleanup(st.Next.FilePath)
+		if st.Next != nil {
+			if p := st.Next.GetFilePath(); p != "" {
+				calls.ScheduleCleanup(p)
+			}
 		}
+	}
+}
+
+func cloneQueueItem(src *queue.Item, user string) *queue.Item {
+	if src == nil {
+		return nil
+	}
+	return &queue.Item{
+		ID:          src.ID,
+		ChannelName: src.ChannelName,
+		Duration:    src.Duration,
+		DurationSec: src.DurationSec,
+		Title:       src.Title,
+		URL:         src.URL,
+		Thumbnail:   src.Thumbnail,
+		User:        user,
+		ViewCount:   src.ViewCount,
+		Video:       src.Video,
 	}
 }
 
 func (a *App) nextPreloadTrack(ctx context.Context, chatID int64) *queue.Item {
 	for attempt := 0; attempt < 10; attempt++ {
+		if ctx.Err() != nil {
+			return nil
+		}
 		a.plMu.Lock()
 		st := a.preloadState[chatID]
 		if st == nil || len(st.Pool) == 0 {
@@ -193,11 +217,30 @@ func (a *App) nextPreloadTrack(ctx context.Context, chatID int64) *queue.Item {
 		if query == "" {
 			query = strings.TrimSpace(song.Title + " " + song.Artist)
 		}
-		tr, err := a.YT.Search(ctx, query, 0, false, user)
-		if err != nil || tr == nil {
-			continue
+
+		// Fast path: reuse cached metadata for already-resolved playlist songs
+		a.plMu.Lock()
+		cachedMeta := a.preloadMeta[query]
+		a.plMu.Unlock()
+
+		var tr *queue.Item
+		if cachedMeta != nil {
+			tr = cloneQueueItem(cachedMeta, user)
+		} else {
+			found, err := a.YT.Search(ctx, query, 0, false, user)
+			if err != nil || found == nil {
+				continue
+			}
+			tr = found
+			a.plMu.Lock()
+			if len(a.preloadMeta) > 1000 {
+				clear(a.preloadMeta)
+			}
+			a.preloadMeta[query] = cloneQueueItem(tr, "")
+			a.plMu.Unlock()
 		}
-		if tr.DurationSec > a.Cfg.DurationLimit {
+
+		if tr.DurationSec <= 0 || tr.DurationSec > a.Cfg.DurationLimit {
 			continue
 		}
 		a.plMu.Lock()
@@ -239,7 +282,7 @@ func (a *App) kickPrefetch(chatID int64) {
 		if err != nil || p == "" {
 			return
 		}
-		tr.FilePath = p
+		tr.SetFilePath(p)
 
 		a.plMu.Lock()
 		cur := a.preloadState[chatID]
@@ -305,10 +348,15 @@ func (a *App) cbPreload(b *gotgbot.Bot, ctx *ext.Context) error {
 			return nil
 		}
 		mk := preloadMenuMarkup(1)
-		if !a.Rich.SwapToMenu(chatID, preloadThumb, preloadTitle, preloadText, &mk) {
-			_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: "Preloaded menu abhi available nahi hai.", ShowAlert: true})
+		if a.Rich.SwapToMenu(chatID, preloadThumb, preloadTitle, preloadText, &mk) {
+			_, _ = cq.Answer(b, nil)
 			return nil
 		}
+		if _, sentOK := a.Rich.SendMenu(chatID, preloadThumb, "", preloadText, &mk, true, false); sentOK {
+			_, _ = cq.Answer(b, nil)
+			return nil
+		}
+		_, _ = b.SendMessage(chatID, preloadText, &gotgbot.SendMessageOpts{ParseMode: "HTML", ReplyMarkup: mk})
 		_, _ = cq.Answer(b, nil)
 
 	case "page":
@@ -317,7 +365,16 @@ func (a *App) cbPreload(b *gotgbot.Bot, ctx *ext.Context) error {
 			page = 2
 		}
 		mk := preloadMenuMarkup(page)
-		if !a.Rich.EditMenu(chatID, msgID, &mk, nil) {
+		if a.Rich.EditMenu(chatID, msgID, &mk, nil) {
+			_, _ = cq.Answer(b, nil)
+			return nil
+		}
+		_, _, err := b.EditMessageReplyMarkup(&gotgbot.EditMessageReplyMarkupOpts{
+			ChatId:      chatID,
+			MessageId:   msgID,
+			ReplyMarkup: mk,
+		})
+		if err != nil {
 			_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: "Menu expire ho gaya. Player se Preloaded dobara kholo.", ShowAlert: true})
 			return nil
 		}
@@ -334,46 +391,97 @@ func (a *App) cbPreload(b *gotgbot.Bot, ctx *ext.Context) error {
 			_, _ = cq.Answer(b, nil)
 			return nil
 		}
+		if !a.DB.GetCall(chatID) {
+			_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["not_playing"], ShowAlert: true})
+			return nil
+		}
+
+		a.plMu.Lock()
+		if a.preloadBusy[chatID] {
+			a.plMu.Unlock()
+			_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: "⏳ Ek song already load ho raha hai, thoda wait karo..."})
+			return nil
+		}
+		a.preloadBusy[chatID] = true
+		a.plMu.Unlock()
+		defer func() {
+			a.plMu.Lock()
+			delete(a.preloadBusy, chatID)
+			a.plMu.Unlock()
+		}()
+
 		key := args[2]
 		songs := a.loadPreloadPlaylist(key)
 		if len(songs) == 0 {
 			_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: "Is list me abhi songs nahi hain.", ShowAlert: true})
 			return nil
 		}
-		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: preloadLabel(key) + " shuru ho rahi hai..."})
+		label := preloadLabel(key)
+		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: label + " shuru ho rahi hai..."})
+
+		loadingTxt := fmt.Sprintf("<b>⏳ %s load ho raha hai...</b>", label)
+		_ = a.Rich.EditMenu(chatID, msgID, nil, &loadingTxt)
+
 		rand.Shuffle(len(songs), func(i, j int) { songs[i], songs[j] = songs[j], songs[i] })
 
 		a.stopPreload(chatID)
 		a.plMu.Lock()
 		a.preloadState[chatID] = &preloadSession{
-			Name: preloadLabel(key),
+			Name: label,
 			Pool: songs,
 			User: mentionHTML(&cq.From),
 		}
 		a.plMu.Unlock()
 
+		// Search & download BEFORE replacing queue[0], so an ending track cannot pop it mid-download.
 		tr := a.nextPreloadTrack(bg, chatID)
 		if tr == nil {
 			a.stopPreload(chatID)
-			_, _ = b.SendMessage(chatID, "Gaana load nahi hua, doosri list try karo.", nil)
+			if !a.Rich.RestorePlayer(chatID) {
+				a.editText(chatID, msgID, "Gaana load nahi hua, doosri list try karo.", nil)
+			} else {
+				_, _ = b.SendMessage(chatID, "Gaana load nahi hua, doosri list try karo.", nil)
+			}
 			return nil
 		}
-		if cur := a.Queue.GetCurrent(chatID); cur != nil && cur.FilePath != "" {
-			calls.ScheduleCleanup(cur.FilePath)
+
+		p := a.YT.FindDownloaded(tr.ID, false)
+		if p == "" {
+			var err error
+			p, err = a.YT.Download(bg, tr.ID, false)
+			if err != nil || p == "" {
+				a.stopPreload(chatID)
+				if !a.Rich.RestorePlayer(chatID) {
+					a.editText(chatID, msgID, "Gaana load nahi hua, doosri list try karo.", nil)
+				} else {
+					_, _ = b.SendMessage(chatID, "Gaana load nahi hua, doosri list try karo.", nil)
+				}
+				return nil
+			}
+		}
+		tr.SetFilePath(p)
+
+		lk := a.playMu(chatID)
+		lk.Lock()
+		if !a.DB.GetCall(chatID) {
+			lk.Unlock()
+			a.stopPreload(chatID)
+			calls.ScheduleCleanup(p)
+			return nil
+		}
+		if cur := a.Queue.GetCurrent(chatID); cur != nil {
+			if cp := cur.GetFilePath(); cp != "" && cp != p {
+				calls.ScheduleCleanup(cp)
+			}
 		}
 		a.Queue.ForceAdd(chatID, tr, 0)
-
-		p, err := a.YT.Download(bg, tr.ID, false)
-		if err != nil || p == "" {
-			a.Queue.RemoveCurrent(chatID)
-			a.stopPreload(chatID)
-			_, _ = b.SendMessage(chatID, "Gaana load nahi hua, doosri list try karo.", nil)
-			return nil
-		}
-		tr.FilePath = p
 		tr.MessageID = msgID
-		_ = a.PlayMedia(bg, chatID, msgID, tr, 0)
-		a.kickPrefetch(chatID)
+		err := a.playMediaLocked(bg, chatID, msgID, tr, 0)
+		lk.Unlock()
+
+		if err == nil {
+			a.kickPrefetch(chatID)
+		}
 	}
 	return nil
 }

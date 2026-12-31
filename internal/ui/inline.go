@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/PaulSonOfLars/gotgbot/v2"
+	"opusmusic-go/internal/calls"
 	"opusmusic-go/internal/config"
 	"opusmusic-go/internal/lang"
 )
@@ -12,6 +13,7 @@ const (
 	StylePrimary = "primary"
 	StyleSuccess = "success"
 	StyleDanger  = "danger"
+	StyleLink    = "link"
 )
 
 func strOr(m map[string]string, key, def string) string {
@@ -55,10 +57,68 @@ func Controls(chatID int64, status, timer string, remove, autoplayOn bool) gotgb
 			apText = "ᴀᴜᴛᴏᴘʟᴀʏ: ᴏɴ ✅"
 			apStyle = StyleSuccess
 		}
-		rows = append(rows, []gotgbot.InlineKeyboardButton{{
-			Text: apText, CallbackData: fmt.Sprintf("controls autoplay %d", chatID), Style: apStyle,
-		}})
+		rows = append(rows, []gotgbot.InlineKeyboardButton{
+			{Text: apText, CallbackData: fmt.Sprintf("controls autoplay %d", chatID), Style: apStyle},
+			{Text: "🎛 ꜰɪʟᴛᴇʀꜱ", CallbackData: fmt.Sprintf("filters open %d", chatID), Style: StylePrimary},
+			{Text: "ᴘʀᴇʟᴏᴀᴅᴇᴅ 🎧", CallbackData: fmt.Sprintf("preload open %d", chatID), Style: StylePrimary},
+		})
 	}
+	return gotgbot.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func FiltersMarkup(chatID int64, activeKey string, fromPlayer bool) gotgbot.InlineKeyboardMarkup {
+	if activeKey == "" {
+		activeKey = "normal"
+	}
+	var rows [][]gotgbot.InlineKeyboardButton
+	var row []gotgbot.InlineKeyboardButton
+	for _, f := range calls.FilterPresets {
+		if f.Key == "normal" {
+			continue
+		}
+		txt := f.Label
+		style := StylePrimary
+		if f.Key == activeKey {
+			txt += " ✅"
+			style = StyleSuccess
+		}
+		row = append(row, gotgbot.InlineKeyboardButton{
+			Text:         txt,
+			CallbackData: fmt.Sprintf("filters set %d %s", chatID, f.Key),
+			Style:        style,
+		})
+		if len(row) == 2 {
+			rows = append(rows, row)
+			row = nil
+		}
+	}
+	if len(row) > 0 {
+		rows = append(rows, row)
+	}
+
+	resetStyle := StyleDanger
+	resetLabel := "🔄 ʀᴇꜱᴇᴛ (ɴᴏʀᴍᴀʟ)"
+	if activeKey == "normal" {
+		resetStyle = StyleSuccess
+		resetLabel = "✅ ɴᴏʀᴍᴀʟ (ᴀᴄᴛɪᴠᴇ)"
+	}
+
+	navBtn := gotgbot.InlineKeyboardButton{
+		Text:         "✖ ᴄʟᴏꜱᴇ",
+		CallbackData: fmt.Sprintf("filters close %d", chatID),
+		Style:        StyleDanger,
+	}
+	if fromPlayer {
+		navBtn = gotgbot.InlineKeyboardButton{
+			Text:         "🔙 ʙᴀᴄᴋ",
+			CallbackData: fmt.Sprintf("filters back %d", chatID),
+			Style:        StylePrimary,
+		}
+	}
+	rows = append(rows, []gotgbot.InlineKeyboardButton{
+		{Text: resetLabel, CallbackData: fmt.Sprintf("filters set %d normal", chatID), Style: resetStyle},
+		navBtn,
+	})
 	return gotgbot.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 

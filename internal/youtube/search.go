@@ -16,6 +16,8 @@ import (
 	"opusmusic-go/internal/queue"
 )
 
+const searchCacheTTL = 15 * time.Minute
+
 var (
 	ytValidRe   = regexp.MustCompile(`(?i)(https?://)?(www\.|m\.|music\.)?(youtube\.com/(watch\?v=|shorts/|playlist\?list=)|youtu\.be/)([A-Za-z0-9_-]{11}|[A-Za-z0-9_-]{12,})`)
 	ytInvalidRe = regexp.MustCompile(`(?i)(https?://)?(www\.|m\.|music\.)?youtube\.com/(channel/|c/|user/|@|results\?|feed/|clip/|live/|embed/|hashtag/|post/|community)`)
@@ -70,26 +72,152 @@ func FormatDuration(sec int) string {
 	return fmt.Sprintf("%02d:%02d", m, s)
 }
 
-// Search searches YouTube quickly via Innertube HTTP API (~150-300ms) and falls back to yt-dlp.
+// Search searches YouTube quickly via in-memory TTL cache -> Innertube HTTP API (~150-300ms) -> yt-dlp fallback.
 func (c *Client) Search(ctx context.Context, query string, msgID int64, video bool, user string) (*queue.Item, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, fmt.Errorf("empty query")
 	}
 
+	cacheKey := fmt.Sprintf("%s:%v", strings.ToLower(query), video)
 	if vid := ExtractVideoID(query); vid != "" {
-		if item, err := c.searchInnertubeOne(ctx, vid, msgID, video, user); err == nil && item != nil {
-			return item, nil
-		}
-		return c.searchYtDlpOne(ctx, c.baseURL+vid, msgID, video, user)
+		cacheKey = fmt.Sprintf("vid:%s:%v", vid, video)
 	}
 
-	items, err := c.SearchMany(ctx, query, 3, video, user)
-	if err == nil && len(items) > 0 {
-		items[0].MessageID = msgID
-		return items[0], nil
+	c.searchMu.RLock()
+	if ce, ok := c.searchCache[cacheKey]; ok && time.Now().Before(ce.expiresAt) && ce.item != nil {
+		cp := ce.item.Clone()
+		cp.MessageID = msgID
+		cp.User = user
+		c.searchMu.RUnlock()
+		return cp, nil
 	}
-	return c.searchYtDlpOne(ctx, "ytsearch1:"+query, msgID, video, user)
+	c.searchMu.RUnlock()
+
+	var result *queue.Item
+	var err error
+	if vid := ExtractVideoID(query); vid != "" {
+		if item, e := c.fetchInnertubePlayer(ctx, vid, msgID, video, user); e == nil && item != nil {
+			result = item
+		} else if item, e := c.searchInnertubeOne(ctx, vid, msgID, video, user); e == nil && item != nil {
+			result = item
+		} else {
+			result, err = c.searchYtDlpOne(ctx, c.baseURL+vid, msgID, video, user)
+		}
+	} else {
+		items, e := c.SearchMany(ctx, query, 3, video, user)
+		if e == nil && len(items) > 0 {
+			items[0].MessageID = msgID
+			result = items[0]
+		} else {
+			result, err = c.searchYtDlpOne(ctx, "ytsearch1:"+query, msgID, video, user)
+		}
+	}
+
+	if err == nil && result != nil {
+		cp := result.Clone()
+		cp.MessageID = 0
+		cp.User = ""
+		cp.FilePath = ""
+		c.searchMu.Lock()
+		if len(c.searchCache) > 500 {
+			clear(c.searchCache)
+		}
+		c.searchCache[cacheKey] = cachedSearch{
+			item:      cp,
+			expiresAt: time.Now().Add(searchCacheTTL),
+		}
+		c.searchMu.Unlock()
+	}
+	return result, err
+}
+
+func (c *Client) fetchInnertubePlayer(ctx context.Context, vid string, msgID int64, video bool, user string) (*queue.Item, error) {
+	payload := map[string]any{
+		"context": map[string]any{
+			"client": map[string]any{
+				"clientName":    "ANDROID",
+				"clientVersion": "19.09.37",
+				"hl":            "en",
+				"gl":            "US",
+			},
+		},
+		"videoId": vid,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("player status %d", resp.StatusCode)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		VideoDetails struct {
+			VideoID       string `json:"videoId"`
+			Title         string `json:"title"`
+			LengthSeconds string `json:"lengthSeconds"`
+			Author        string `json:"author"`
+			ViewCount     string `json:"viewCount"`
+			IsLiveContent bool   `json:"isLiveContent"`
+			Thumbnail     struct {
+				Thumbnails []struct {
+					URL string `json:"url"`
+				} `json:"thumbnails"`
+			} `json:"thumbnail"`
+		} `json:"videoDetails"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	vd := parsed.VideoDetails
+	if vd.VideoID == "" || vd.Title == "" || vd.IsLiveContent {
+		return nil, fmt.Errorf("invalid player details")
+	}
+	durSec, _ := strconv.Atoi(vd.LengthSeconds)
+	if durSec <= 0 {
+		return nil, fmt.Errorf("zero duration")
+	}
+	title := vd.Title
+	if len([]rune(title)) > 48 {
+		title = string([]rune(title)[:48])
+	}
+	thumb := fmt.Sprintf("https://i.ytimg.com/vi/%s/hqdefault.jpg", vd.VideoID)
+	if n := len(vd.Thumbnail.Thumbnails); n > 0 && vd.Thumbnail.Thumbnails[n-1].URL != "" {
+		thumb = strings.Split(vd.Thumbnail.Thumbnails[n-1].URL, "?")[0]
+	}
+	return &queue.Item{
+		ID:          vd.VideoID,
+		ChannelName: vd.Author,
+		Duration:    FormatDuration(durSec),
+		DurationSec: durSec,
+		MessageID:   msgID,
+		Title:       title,
+		Thumbnail:   thumb,
+		URL:         c.baseURL + vd.VideoID,
+		User:        user,
+		ViewCount:   vd.ViewCount,
+		Video:       video,
+	}, nil
 }
 
 func (c *Client) searchInnertubeOne(ctx context.Context, vid string, msgID int64, video bool, user string) (*queue.Item, error) {

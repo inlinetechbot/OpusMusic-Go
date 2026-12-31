@@ -135,10 +135,7 @@ func (a *Assistant) GetGroupParticipantsCount(chatID int64) (int, error) {
 	if call == nil {
 		return 0, fmt.Errorf("no active group call")
 	}
-	res, err := a.App.PhoneGetGroupParticipants(&tg.PhoneGetGroupParticipantsParams{
-		Call:  call,
-		Limit: 10,
-	})
+	res, err := a.App.PhoneGetGroupParticipants(call, nil, nil, "", 10)
 	if err != nil {
 		return 0, err
 	}

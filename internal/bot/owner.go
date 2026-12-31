@@ -622,7 +622,13 @@ func (a *App) handleServiceEvents(b *gotgbot.Bot, ctx *ext.Context) error {
 	}
 	bg := context.Background()
 
-	if msg.VideoChatStarted != nil || msg.VideoChatEnded != nil {
+	if msg.VideoChatStarted != nil {
+		if !a.DB.GetCall(msg.Chat.Id) {
+			a.Calls.InvalidateGroupCall(msg.Chat.Id)
+		}
+		return nil
+	}
+	if msg.VideoChatEnded != nil {
 		a.StopChat(bg, msg.Chat.Id)
 		return nil
 	}

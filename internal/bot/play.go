@@ -63,13 +63,58 @@ func (a *App) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 		}
 	}
 
+	var assistantCh chan bool
 	if !a.DB.GetCall(msg.Chat.Id) {
-		if !a.ensureAssistantInChat(bg, msg, l) {
-			return nil
-		}
+		assistantCh = make(chan bool, 1)
+		go func() {
+			assistantCh <- a.ensureAssistantInChat(bg, msg, l)
+		}()
 	}
 
-	_, _ = b.DeleteMessage(msg.Chat.Id, msg.MessageId, nil)
+	go func() {
+		_, _ = b.DeleteMessage(msg.Chat.Id, msg.MessageId, nil)
+	}()
+
+	type searchRes struct {
+		item     *queue.Item
+		playlist []*queue.Item
+		errCode  string
+	}
+	var searchCh chan searchRes
+	isDirectSearch := !(msg.ReplyToMessage != nil && hasPlayableMedia(msg.ReplyToMessage)) && !isM3U8 && !(rawURL != "" && strings.Contains(rawURL, "playlist"))
+
+	if isDirectSearch {
+		var query string
+		if rawURL != "" {
+			query = rawURL
+		} else {
+			queryParts := args[1:]
+			if len(queryParts) > 0 && queryParts[0] == "-f" {
+				queryParts = queryParts[1:]
+			}
+			if len(queryParts) > 0 && queryParts[0] == "-v" {
+				video = a.Cfg.VideoPlay
+				queryParts = queryParts[1:]
+			}
+			query = strings.TrimSpace(strings.Join(queryParts, " "))
+			if query == "" {
+				if assistantCh != nil {
+					<-assistantCh
+				}
+				_, _ = msg.Reply(b, l["play_usage"], &gotgbot.SendMessageOpts{ParseMode: "HTML"})
+				return nil
+			}
+		}
+		searchCh = make(chan searchRes, 1)
+		go func(q string, vid bool) {
+			found, err := a.YT.Search(bg, q, 0, vid, mentionHTML(msg.From))
+			if err != nil || found == nil {
+				searchCh <- searchRes{errCode: "not_found"}
+				return
+			}
+			searchCh <- searchRes{item: found}
+		}(query, video)
+	}
 
 	sent, err := b.SendMessage(msg.Chat.Id, l["play_searching"], &gotgbot.SendMessageOpts{ParseMode: "HTML"})
 	if err != nil {
@@ -80,7 +125,15 @@ func (a *App) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 	var item *queue.Item
 	var playlistTracks []*queue.Item
 
-	if msg.ReplyToMessage != nil && hasPlayableMedia(msg.ReplyToMessage) {
+	if searchCh != nil {
+		sr := <-searchCh
+		if sr.item == nil {
+			a.editText(msg.Chat.Id, sent.MessageId, lang.Fmt(l["play_not_found"], a.Cfg.SupportChat), nil)
+			return nil
+		}
+		item = sr.item
+		item.MessageID = sent.MessageId
+	} else if msg.ReplyToMessage != nil && hasPlayableMedia(msg.ReplyToMessage) {
 		item = a.downloadTelegramMedia(bg, msg.ReplyToMessage, sent.MessageId, msg.Chat.Id, l)
 		if item == nil {
 			return nil
@@ -96,51 +149,25 @@ func (a *App) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 			Video:     video,
 			IsStream:  true,
 		}
-	} else if rawURL != "" {
-		if strings.Contains(rawURL, "playlist") {
-			a.editText(msg.Chat.Id, sent.MessageId, l["playlist_fetch"], nil)
-			tracks, err := a.YT.Playlist(bg, a.Cfg.PlaylistLimit, mention, rawURL, video)
-			if err != nil || len(tracks) == 0 {
-				a.editText(msg.Chat.Id, sent.MessageId, l["playlist_error"], nil)
-				return nil
-			}
-			item = tracks[0]
-			item.MessageID = sent.MessageId
-			playlistTracks = tracks[1:]
-		} else {
-			found, err := a.YT.Search(bg, rawURL, sent.MessageId, video, mention)
-			if err == nil {
-				item = found
-			}
-		}
-		if item == nil {
-			a.editText(msg.Chat.Id, sent.MessageId, lang.Fmt(l["play_not_found"], a.Cfg.SupportChat), nil)
+	} else if rawURL != "" && strings.Contains(rawURL, "playlist") {
+		a.editText(msg.Chat.Id, sent.MessageId, l["playlist_fetch"], nil)
+		tracks, err := a.YT.Playlist(bg, a.Cfg.PlaylistLimit, mention, rawURL, video)
+		if err != nil || len(tracks) == 0 {
+			a.editText(msg.Chat.Id, sent.MessageId, l["playlist_error"], nil)
 			return nil
 		}
-	} else {
-		queryParts := args[1:]
-		if len(queryParts) > 0 && queryParts[0] == "-f" {
-			queryParts = queryParts[1:]
-		}
-		if len(queryParts) > 0 && queryParts[0] == "-v" {
-			video = a.Cfg.VideoPlay
-			queryParts = queryParts[1:]
-		}
-		query := strings.TrimSpace(strings.Join(queryParts, " "))
-		if query == "" {
-			a.editText(msg.Chat.Id, sent.MessageId, l["play_usage"], nil)
-			return nil
-		}
-		found, err := a.YT.Search(bg, query, sent.MessageId, video, mention)
-		if err != nil || found == nil {
-			a.editText(msg.Chat.Id, sent.MessageId, lang.Fmt(l["play_not_found"], a.Cfg.SupportChat), nil)
-			return nil
-		}
-		item = found
+		item = tracks[0]
+		item.MessageID = sent.MessageId
+		playlistTracks = tracks[1:]
 	}
 
 	if item.DurationSec > a.Cfg.DurationLimit {
 		a.editText(msg.Chat.Id, sent.MessageId, lang.Fmt(l["play_duration_limit"], a.Cfg.DurationLimit/60), nil)
+		return nil
+	}
+
+	if assistantCh != nil && !<-assistantCh {
+		_, _ = b.DeleteMessage(msg.Chat.Id, sent.MessageId, nil)
 		return nil
 	}
 
@@ -156,10 +183,12 @@ func (a *App) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 			html.EscapeString(item.Title),
 			item.Duration,
 		)
-		_, _ = b.SendMessage(a.Cfg.LoggerID, logTxt, &gotgbot.SendMessageOpts{
-			ParseMode:          "HTML",
-			LinkPreviewOptions: &gotgbot.LinkPreviewOptions{IsDisabled: true},
-		})
+		go func(txt string) {
+			_, _ = b.SendMessage(a.Cfg.LoggerID, txt, &gotgbot.SendMessageOpts{
+				ParseMode:          "HTML",
+				LinkPreviewOptions: &gotgbot.LinkPreviewOptions{IsDisabled: true},
+			})
+		}(logTxt)
 	}
 
 	item.User = mention
@@ -178,9 +207,9 @@ func (a *App) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 		}
 	}
 
-	if item.FilePath == "" {
-		item.FilePath = a.YT.FindDownloaded(item.ID, item.Video)
-		if item.FilePath == "" {
+	if item.GetFilePath() == "" {
+		fp := a.YT.FindDownloaded(item.ID, item.Video)
+		if fp == "" {
 			a.editText(msg.Chat.Id, sent.MessageId, l["play_downloading"], nil)
 			path, err := a.YT.Download(bg, item.ID, item.Video)
 			if err != nil || path == "" {
@@ -188,8 +217,9 @@ func (a *App) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 				a.editText(msg.Chat.Id, sent.MessageId, lang.Fmt(l["error_no_file"], a.Cfg.SupportChat), nil)
 				return nil
 			}
-			item.FilePath = path
+			fp = path
 		}
+		item.SetFilePath(fp)
 	}
 
 	_ = a.PlayMedia(bg, msg.Chat.Id, sent.MessageId, item, 0)
@@ -219,6 +249,13 @@ func (a *App) appendPlaylistTracks(chatID int64, tracks []*queue.Item, l map[str
 }
 
 func (a *App) ensureAssistantInChat(ctx context.Context, msg *gotgbot.Message, l map[string]string) bool {
+	a.inChatMu.RLock()
+	lastOK, cached := a.inChatCache[msg.Chat.Id]
+	a.inChatMu.RUnlock()
+	if cached && time.Since(lastOK) < 10*time.Minute {
+		return true
+	}
+
 	acc, err := a.Calls.GetAssistant(ctx, msg.Chat.Id)
 	if err != nil || acc.Self == nil {
 		return false
@@ -240,6 +277,9 @@ func (a *App) ensureAssistantInChat(ctx context.Context, msg *gotgbot.Message, l
 			}
 		}
 		if st != "left" && st != "kicked" {
+			a.inChatMu.Lock()
+			a.inChatCache[msg.Chat.Id] = time.Now()
+			a.inChatMu.Unlock()
 			return true
 		}
 	}
@@ -262,11 +302,10 @@ func (a *App) ensureAssistantInChat(ctx context.Context, msg *gotgbot.Message, l
 	}
 
 	invMsg, _ := a.Bot.SendMessage(msg.Chat.Id, lang.Fmt(l["play_invite"], a.Bot.FirstName), &gotgbot.SendMessageOpts{ParseMode: "HTML"})
-	time.Sleep(1500 * time.Millisecond)
 
 	if joinErr := acc.JoinChat(invite); joinErr != nil {
 		if strings.Contains(joinErr.Error(), "INVITE_REQUEST_SENT") {
-			time.Sleep(1500 * time.Millisecond)
+			time.Sleep(500 * time.Millisecond)
 			_, _ = a.Bot.ApproveChatJoinRequest(msg.Chat.Id, acc.Self.ID, nil)
 		} else {
 			if invMsg != nil {
@@ -276,9 +315,12 @@ func (a *App) ensureAssistantInChat(ctx context.Context, msg *gotgbot.Message, l
 		}
 	}
 	if invMsg != nil {
-		_, _ = a.Bot.DeleteMessage(msg.Chat.Id, invMsg.MessageId, nil)
+		go a.Bot.DeleteMessage(msg.Chat.Id, invMsg.MessageId, nil)
 	}
 	acc.ResolveChat(msg.Chat.Id)
+	a.inChatMu.Lock()
+	a.inChatCache[msg.Chat.Id] = time.Now()
+	a.inChatMu.Unlock()
 	return true
 }
 

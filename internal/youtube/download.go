@@ -19,6 +19,7 @@ import (
 	"github.com/PaulSonOfLars/gotgbot/v2"
 	"opusmusic-go/internal/config"
 	"opusmusic-go/internal/db"
+	"opusmusic-go/internal/queue"
 )
 
 const (
@@ -67,14 +68,22 @@ type Client struct {
 	uploadMu  sync.Mutex
 	uploading map[string]bool
 
+	searchMu    sync.RWMutex
+	searchCache map[string]cachedSearch
+
 	cookieMu sync.RWMutex
 	cookies  []string
+}
+
+type cachedSearch struct {
+	item      *queue.Item
+	expiresAt time.Time
 }
 
 func New(cfg *config.Config, database *db.Database, bot *gotgbot.Bot) *Client {
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
-			Timeout:   20 * time.Second,
+			Timeout:   8 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		MaxIdleConns:        100,
@@ -91,6 +100,7 @@ func New(cfg *config.Config, database *db.Database, bot *gotgbot.Bot) *Client {
 		blockedUntil: make(map[string]time.Time),
 		locks:        make(map[string]*sync.Mutex),
 		uploading:    make(map[string]bool),
+		searchCache:  make(map[string]cachedSearch),
 	}
 
 	if cfg.OpusDLURL != "" {
@@ -520,7 +530,9 @@ func (c *Client) ytdlpRun(ctx context.Context, videoID string, video bool, cooki
 		"--no-check-certificates",
 		"--retries", "3",
 		"--fragment-retries", "3",
-		"--socket-timeout", "20",
+		"--concurrent-fragments", "4",
+		"--no-mtime",
+		"--socket-timeout", "15",
 		"--geo-bypass",
 		"--match-filter", fmt.Sprintf("duration < %d", c.cfg.DurationLimit),
 		"-o", filepath.Join(DownloadDir, "%(id)s.%(ext)s"),

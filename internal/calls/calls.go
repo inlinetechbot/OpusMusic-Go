@@ -19,11 +19,41 @@ import (
 )
 
 const (
-	connectTimeout = 20 * time.Second
-	cleanupDelay   = 30 * time.Minute
+	connectTimeout     = 20 * time.Second
+	cleanupDelay       = 30 * time.Minute
+	minStreamAgeForEnd = 900 * time.Millisecond
 )
 
 type StreamEndHandler func(chatID int64)
+
+type FilterPreset struct {
+	Key       string
+	Label     string
+	ShortName string
+	FFmpegArg string
+}
+
+var FilterPresets = []FilterPreset{
+	{Key: "normal", Label: "🎛 Normal (Off)", ShortName: "Normal", FFmpegArg: ""},
+	{Key: "bassboost", Label: "🔊 Bass Boost", ShortName: "Bass Boost", FFmpegArg: "bass=g=8:f=110:w=0.6"},
+	{Key: "8d", Label: "🎧 8D Audio", ShortName: "8D Audio", FFmpegArg: "apulsator=hz=0.125"},
+	{Key: "nightcore", Label: "⚡ Nightcore", ShortName: "Nightcore", FFmpegArg: "aresample=48000,asetrate=48000*1.25,aresample=48000"},
+	{Key: "slowed", Label: "🌙 Slowed + Reverb", ShortName: "Slowed", FFmpegArg: "aresample=48000,asetrate=48000*0.85,aresample=48000,aecho=0.8:0.88:60:0.4"},
+	{Key: "vaporwave", Label: "🌊 Vaporwave", ShortName: "Vaporwave", FFmpegArg: "aresample=48000,asetrate=48000*0.8,aresample=48000"},
+	{Key: "treble", Label: "✨ Treble Boost", ShortName: "Treble", FFmpegArg: "treble=g=6:f=3000:w=0.5"},
+	{Key: "karaoke", Label: "🎤 Karaoke", ShortName: "Karaoke", FFmpegArg: "stereotools=mlev=0.015625"},
+	{Key: "loud", Label: "🔥 Super Loud", ShortName: "Super Loud", FFmpegArg: "acompressor=threshold=-12dB:ratio=4:makeup=6dB,bass=g=5:f=100"},
+}
+
+func FindFilter(key string) (FilterPreset, bool) {
+	key = strings.ToLower(strings.TrimSpace(key))
+	for _, f := range FilterPresets {
+		if f.Key == key {
+			return f, true
+		}
+	}
+	return FilterPreset{}, false
+}
 
 type Manager struct {
 	cfg        *config.Config
@@ -31,24 +61,69 @@ type Manager struct {
 	queue      *queue.Manager
 	assistants []*Assistant
 
-	mu           sync.RWMutex
-	onStreamEnd  StreamEndHandler
-	streamActive map[int64]bool
+	mu            sync.RWMutex
+	onStreamEnd   StreamEndHandler
+	chatLocks     map[int64]*sync.Mutex
+	switching     map[int64]bool
+	streamStarted map[int64]time.Time
+	filters       map[int64]string
 }
 
 func NewManager(cfg *config.Config, database *db.Database, q *queue.Manager) *Manager {
 	return &Manager{
-		cfg:          cfg,
-		db:           database,
-		queue:        q,
-		streamActive: make(map[int64]bool),
+		cfg:           cfg,
+		db:            database,
+		queue:         q,
+		chatLocks:     make(map[int64]*sync.Mutex),
+		switching:     make(map[int64]bool),
+		streamStarted: make(map[int64]time.Time),
+		filters:       make(map[int64]string),
 	}
+}
+
+func (m *Manager) chatMu(chatID int64) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lk, ok := m.chatLocks[chatID]
+	if !ok {
+		lk = &sync.Mutex{}
+		m.chatLocks[chatID] = lk
+	}
+	return lk
 }
 
 func (m *Manager) SetStreamEndHandler(fn StreamEndHandler) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.onStreamEnd = fn
+}
+
+func (m *Manager) GetFilter(chatID int64) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	f := m.filters[chatID]
+	if f == "" {
+		return "normal"
+	}
+	return f
+}
+
+func (m *Manager) SetFilter(chatID int64, key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if key == "" || key == "normal" {
+		delete(m.filters, chatID)
+	} else {
+		m.filters[chatID] = key
+	}
+}
+
+func (m *Manager) InvalidateGroupCall(chatID int64) {
+	for _, acc := range m.assistants {
+		acc.mu.Lock()
+		delete(acc.inputGroupCalls, chatID)
+		acc.mu.Unlock()
+	}
 }
 
 func (m *Manager) Boot() error {
@@ -185,15 +260,22 @@ func (m *Manager) registerBindings(acc *Assistant) {
 			return
 		}
 		m.mu.RLock()
+		isSwitching := m.switching[chatID]
+		startedAt := m.streamStarted[chatID]
 		handler := m.onStreamEnd
 		m.mu.RUnlock()
+
+		// Ignore spurious OnStreamEnd emitted while switching streams or before stream actually ran
+		if isSwitching || startedAt.IsZero() || time.Since(startedAt) < minStreamAgeForEnd {
+			return
+		}
 		if handler != nil {
 			go handler(chatID)
 		}
 	})
 }
 
-func buildMediaDesc(filePath string, video bool, seekSec int) ntgcalls.MediaDescription {
+func buildMediaDesc(filePath string, video bool, seekSec int, filterKey string) ntgcalls.MediaDescription {
 	seekArg := ""
 	if seekSec > 1 {
 		seekArg = fmt.Sprintf("-ss %d ", seekSec)
@@ -202,10 +284,14 @@ func buildMediaDesc(filePath string, video bool, seekSec int) ntgcalls.MediaDesc
 	if strings.HasPrefix(filePath, "http://") || strings.HasPrefix(filePath, "https://") {
 		reconnect = "-reconnect 1 -reconnect_at_eof 1 -reconnect_streamed 1 -reconnect_delay_max 2 "
 	}
+	afArg := ""
+	if preset, ok := FindFilter(filterKey); ok && preset.FFmpegArg != "" {
+		afArg = fmt.Sprintf("-af %q ", preset.FFmpegArg)
+	}
 
 	audioCmd := fmt.Sprintf(
-		"ffmpeg %s%s-i %q -f s16le -ac 2 -ar 48000 -v quiet pipe:1",
-		reconnect, seekArg, filePath,
+		"ffmpeg -nostdin -fflags +nobuffer %s%s-i %q %s-f s16le -ac 2 -ar 48000 -v quiet pipe:1",
+		reconnect, seekArg, filePath, afArg,
 	)
 	desc := ntgcalls.MediaDescription{
 		Microphone: &ntgcalls.AudioDescription{
@@ -218,7 +304,7 @@ func buildMediaDesc(filePath string, video bool, seekSec int) ntgcalls.MediaDesc
 
 	if video {
 		videoCmd := fmt.Sprintf(
-			"ffmpeg %s%s-i %q -f rawvideo -r 30 -pix_fmt yuv420p -vf scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2 -v quiet pipe:1",
+			"ffmpeg -nostdin -fflags +nobuffer %s%s-i %q -f rawvideo -r 30 -pix_fmt yuv420p -vf scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2 -v quiet pipe:1",
 			reconnect, seekArg, filePath,
 		)
 		desc.Camera = &ntgcalls.VideoDescription{
@@ -232,12 +318,18 @@ func buildMediaDesc(filePath string, video bool, seekSec int) ntgcalls.MediaDesc
 	return desc
 }
 
-func (m *Manager) getInputGroupCall(acc *Assistant, chatID int64) (tg.InputGroupCall, error) {
-	acc.mu.RLock()
-	call := acc.inputGroupCalls[chatID]
-	acc.mu.RUnlock()
-	if call != nil {
-		return call, nil
+func (m *Manager) getInputGroupCall(acc *Assistant, chatID int64, forceRefresh bool) (tg.InputGroupCall, error) {
+	if !forceRefresh {
+		acc.mu.RLock()
+		call := acc.inputGroupCalls[chatID]
+		acc.mu.RUnlock()
+		if call != nil {
+			return call, nil
+		}
+	} else {
+		acc.mu.Lock()
+		delete(acc.inputGroupCalls, chatID)
+		acc.mu.Unlock()
 	}
 
 	peer, err := acc.App.ResolvePeer(chatID)
@@ -275,17 +367,63 @@ func (m *Manager) getInputGroupCall(acc *Assistant, chatID int64) (tg.InputGroup
 }
 
 func (m *Manager) PlayStream(ctx context.Context, chatID int64, filePath string, video bool, seekSec int) error {
+	if !strings.HasPrefix(filePath, "http://") && !strings.HasPrefix(filePath, "https://") {
+		st, err := os.Stat(filePath)
+		if err != nil || st.Size() == 0 {
+			return fmt.Errorf("media file missing or empty: %s", filePath)
+		}
+	}
+
+	lk := m.chatMu(chatID)
+	lk.Lock()
+	defer lk.Unlock()
+
 	acc, err := m.GetAssistant(ctx, chatID)
 	if err != nil {
 		return err
 	}
 
-	desc := buildMediaDesc(filePath, video, seekSec)
+	m.mu.Lock()
+	m.switching[chatID] = true
+	filterKey := m.filters[chatID]
+	m.mu.Unlock()
+
+	defer func() {
+		// Brief grace window so any async OnStreamEnd from the replaced stream is ignored.
+		go func(cid int64) {
+			time.Sleep(250 * time.Millisecond)
+			m.mu.Lock()
+			m.switching[cid] = false
+			m.mu.Unlock()
+		}(chatID)
+	}()
+
+	desc := buildMediaDesc(filePath, video, seekSec, filterKey)
 	active, err := acc.Binding.Calls()
 	if err == nil {
 		if _, ok := active[chatID]; ok {
 			if err := acc.Binding.SetStreamSources(chatID, ntgcalls.CaptureStream, desc); err == nil {
+				m.mu.Lock()
+				m.streamStarted[chatID] = time.Now()
+				m.mu.Unlock()
 				m.db.AddCall(chatID)
+
+				acc.mu.RLock()
+				call := acc.inputGroupCalls[chatID]
+				acc.mu.RUnlock()
+				if call != nil && acc.Self != nil {
+					go func(c tg.InputGroupCall, vid bool) {
+						_, _ = acc.App.PhoneEditGroupCallParticipant(&tg.PhoneEditGroupCallParticipantParams{
+							Call: c,
+							Participant: &tg.InputPeerUser{
+								UserID:     acc.Self.ID,
+								AccessHash: acc.Self.AccessHash,
+							},
+							Muted:        false,
+							VideoStopped: !vid,
+						})
+					}(call, video)
+				}
 				return nil
 			}
 			_ = acc.Binding.Stop(chatID)
@@ -313,22 +451,32 @@ func (m *Manager) PlayStream(ctx context.Context, chatID int64, filePath string,
 		return err
 	}
 
-	inputCall, err := m.getInputGroupCall(acc, chatID)
+	inputCall, err := m.getInputGroupCall(acc, chatID, false)
 	if err != nil {
 		_ = acc.Binding.Stop(chatID)
 		return err
 	}
 
-	updates, err := acc.App.PhoneJoinGroupCall(&tg.PhoneJoinGroupCallParams{
-		Muted:        false,
-		VideoStopped: !video,
-		Call:         inputCall,
-		JoinAs: &tg.InputPeerUser{
-			UserID:     acc.Self.ID,
-			AccessHash: acc.Self.AccessHash,
-		},
-		Params: &tg.DataJson{Data: jsonParams},
-	})
+	joinCall := func(call tg.InputGroupCall) (tg.Updates, error) {
+		return acc.App.PhoneJoinGroupCall(&tg.PhoneJoinGroupCallParams{
+			Muted:        false,
+			VideoStopped: !video,
+			Call:         call,
+			JoinAs: &tg.InputPeerUser{
+				UserID:     acc.Self.ID,
+				AccessHash: acc.Self.AccessHash,
+			},
+			Params: &tg.DataJson{Data: jsonParams},
+		})
+	}
+
+	updates, err := joinCall(inputCall)
+	if err != nil && (strings.Contains(err.Error(), "GROUPCALL_INVALID") || strings.Contains(err.Error(), "GROUPCALL_FORBIDDEN")) {
+		// Cached InputGroupCall may be stale from a previous VC; refresh and retry once.
+		if freshCall, refreshErr := m.getInputGroupCall(acc, chatID, true); refreshErr == nil {
+			updates, err = joinCall(freshCall)
+		}
+	}
 	if err != nil {
 		_ = acc.Binding.Stop(chatID)
 		return err
@@ -362,11 +510,17 @@ func (m *Manager) PlayStream(ctx context.Context, chatID int64, filePath string,
 		return fmt.Errorf("voice chat connect timeout")
 	}
 
+	m.mu.Lock()
+	m.streamStarted[chatID] = time.Now()
+	m.mu.Unlock()
 	m.db.AddCall(chatID)
 	return nil
 }
 
 func (m *Manager) Pause(ctx context.Context, chatID int64) (bool, error) {
+	lk := m.chatMu(chatID)
+	lk.Lock()
+	defer lk.Unlock()
 	acc, err := m.GetAssistant(ctx, chatID)
 	if err != nil {
 		return false, err
@@ -376,6 +530,9 @@ func (m *Manager) Pause(ctx context.Context, chatID int64) (bool, error) {
 }
 
 func (m *Manager) Resume(ctx context.Context, chatID int64) (bool, error) {
+	lk := m.chatMu(chatID)
+	lk.Lock()
+	defer lk.Unlock()
 	acc, err := m.GetAssistant(ctx, chatID)
 	if err != nil {
 		return false, err
@@ -385,10 +542,22 @@ func (m *Manager) Resume(ctx context.Context, chatID int64) (bool, error) {
 }
 
 func (m *Manager) Stop(ctx context.Context, chatID int64) {
+	lk := m.chatMu(chatID)
+	lk.Lock()
+	defer lk.Unlock()
+
+	m.mu.Lock()
+	m.switching[chatID] = true
+	delete(m.streamStarted, chatID)
+	delete(m.filters, chatID)
+	m.mu.Unlock()
+
 	oldQueue := m.queue.Clear(chatID)
 	for _, it := range oldQueue {
-		if it != nil && it.FilePath != "" {
-			ScheduleCleanup(it.FilePath)
+		if it != nil {
+			if p := it.GetFilePath(); p != "" {
+				ScheduleCleanup(p)
+			}
 		}
 	}
 	m.db.RemoveCall(chatID)
@@ -400,12 +569,21 @@ func (m *Manager) Stop(ctx context.Context, chatID int64) {
 	}
 	_ = acc.Binding.Stop(chatID)
 
-	acc.mu.RLock()
+	acc.mu.Lock()
 	call := acc.inputGroupCalls[chatID]
-	acc.mu.RUnlock()
+	delete(acc.inputGroupCalls, chatID)
+	acc.mu.Unlock()
+
 	if call != nil {
 		_, _ = acc.App.PhoneLeaveGroupCall(call, 0)
 	}
+
+	go func(cid int64) {
+		time.Sleep(250 * time.Millisecond)
+		m.mu.Lock()
+		m.switching[cid] = false
+		m.mu.Unlock()
+	}(chatID)
 }
 
 func (m *Manager) Ping() float64 {

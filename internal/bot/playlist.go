@@ -141,7 +141,7 @@ func (a *App) handlePlaylist(b *gotgbot.Bot, ctx *ext.Context) error {
 			a.editText(msg.Chat.Id, sent.MessageId, lang.Fmt(l["error_no_file"], a.Cfg.SupportChat), nil)
 			return nil
 		}
-		first.FilePath = path
+		first.SetFilePath(path)
 		first.MessageID = sent.MessageId
 		if err := a.PlayMedia(bg, msg.Chat.Id, sent.MessageId, first, 0); err == nil {
 			_, _ = b.SendMessage(msg.Chat.Id, lang.Fmt(l["playlist_loaded"], html.EscapeString(name), len(tracksData)), &gotgbot.SendMessageOpts{ParseMode: "HTML"})

@@ -9,20 +9,53 @@ import (
 	"github.com/joho/godotenv"
 )
 
+// Non-sensitive bot defaults live directly in config.go so .env only needs secrets/IDs.
+const (
+	defaultDurationLimitMin = 60
+	defaultQueueLimit       = 20
+	defaultPlaylistLimit    = 20
+	defaultStickerID        = "CAACAgEAAxkBAAEgP2NqTxzvHmExFQoQgMKgpgMOuWjqDAACYwUAAtXZYEXWX3FvXNx8kzwE"
+	defaultSupportChannel   = "https://t.me/Alfabots_update"
+	defaultSupportChat      = "https://t.me/Alfabots_support"
+	defaultAutoLeave        = false
+	defaultAutoEnd          = false
+	defaultThumbGen         = true
+	defaultVideoPlay        = true
+	defaultLangCode         = "en"
+	defaultThumbURL         = "https://te.legra.ph/file/3e40a408286d4eda24191.jpg"
+	defaultPingImg          = "https://files.catbox.moe/1pd1yz.png"
+	defaultAPIRace          = 3
+	defaultAPITotalTimeout  = 45
+	defaultUseAPI           = true
+	defaultRichStart        = true
+	defaultRichHelp         = true
+	defaultRichQueue        = true
+	defaultRichQuote        = true
+	defaultRichTimerGap     = 12
+	defaultPort             = "8000"
+)
+
 type Config struct {
-	APIID           int32
-	APIHash         string
-	BotToken        string
-	MongoURL        string
-	LoggerID        int64
-	OwnerIDs        []int64
+	// Sensitive credentials & IDs (loaded from .env / environment)
+	APIID      int32
+	APIHash    string
+	BotToken   string
+	MongoURL   string
+	LoggerID   int64
+	OwnerIDs   []int64
+	Session1   string
+	Session2   string
+	Session3   string
+	CacheID    int64
+	OpusDLURL  string
+	OpusDLKeys []string
+	CookiesURL []string
+
+	// Bot settings & UI configuration (filled with built-in defaults; env override optional)
 	DurationLimit   int // seconds
 	QueueLimit      int
 	PlaylistLimit   int
 	StickerID       string
-	Session1        string
-	Session2        string
-	Session3        string
 	SupportChannel  string
 	SupportChat     string
 	AutoLeave       bool
@@ -30,14 +63,10 @@ type Config struct {
 	ThumbGen        bool
 	VideoPlay       bool
 	LangCode        string
-	CookiesURL      []string
 	DefaultThumb    string
 	PingImg         string
 	StartImg        []string
 	StartVideo      []string
-	CacheID         int64
-	OpusDLURL       string
-	OpusDLKeys      []string
 	APIRace         int
 	APITotalTimeout int
 	UseAPI          bool
@@ -53,41 +82,44 @@ func Load() (*Config, error) {
 	_ = godotenv.Load()
 
 	cfg := &Config{
-		APIID:           int32(envInt("API_ID", 0)),
-		APIHash:         strings.TrimSpace(os.Getenv("API_HASH")),
-		BotToken:        strings.TrimSpace(os.Getenv("BOT_TOKEN")),
-		MongoURL:        strings.TrimSpace(os.Getenv("MONGO_URL")),
-		LoggerID:        envInt64("LOGGER_ID", 0),
-		OwnerIDs:        parseInt64List(os.Getenv("OWNER_ID")),
-		DurationLimit:   envInt("DURATION_LIMIT", 60) * 60,
-		QueueLimit:      envInt("QUEUE_LIMIT", 20),
-		PlaylistLimit:   envInt("PLAYLIST_LIMIT", 20),
-		StickerID:       envStr("STICKER_ID", "CAACAgEAAxkBAAEgP2NqTxzvHmExFQoQgMKgpgMOuWjqDAACYwUAAtXZYEXWX3FvXNx8kzwE"),
-		Session1:        strings.TrimSpace(os.Getenv("SESSION")),
-		Session2:        strings.TrimSpace(os.Getenv("SESSION2")),
-		Session3:        strings.TrimSpace(os.Getenv("SESSION3")),
-		SupportChannel:  envStr("SUPPORT_CHANNEL", "https://t.me/Alfabots_update"),
-		SupportChat:     envStr("SUPPORT_CHAT", "https://t.me/Alfabots_support"),
-		AutoLeave:       envBool("AUTO_LEAVE", false),
-		AutoEnd:         envBool("AUTO_END", false),
-		ThumbGen:        envBool("THUMB_GEN", true),
-		VideoPlay:       envBool("VIDEO_PLAY", true),
-		LangCode:        envStr("LANG_CODE", "en"),
-		DefaultThumb:    envStr("DEFAULT_THUMB", "https://te.legra.ph/file/3e40a408286d4eda24191.jpg"),
-		PingImg:         envStr("PING_IMG", "https://files.catbox.moe/1pd1yz.png"),
+		// Sensitive environment variables
+		APIID:     int32(envInt("API_ID", 0)),
+		APIHash:   strings.TrimSpace(os.Getenv("API_HASH")),
+		BotToken:  strings.TrimSpace(os.Getenv("BOT_TOKEN")),
+		MongoURL:  strings.TrimSpace(os.Getenv("MONGO_URL")),
+		LoggerID:  envInt64("LOGGER_ID", 0),
+		OwnerIDs:  parseInt64List(os.Getenv("OWNER_ID")),
+		Session1:  strings.TrimSpace(os.Getenv("SESSION")),
+		Session2:  strings.TrimSpace(os.Getenv("SESSION2")),
+		Session3:  strings.TrimSpace(os.Getenv("SESSION3")),
+		CacheID:   envInt64("CACHE_ID", 0),
+		OpusDLURL: strings.TrimRight(strings.TrimSpace(os.Getenv("OPUSDL_URL")), "/"),
+
+		// Non-sensitive defaults (configured here; env overrides still respected if set)
+		DurationLimit:   envInt("DURATION_LIMIT", defaultDurationLimitMin) * 60,
+		QueueLimit:      envInt("QUEUE_LIMIT", defaultQueueLimit),
+		PlaylistLimit:   envInt("PLAYLIST_LIMIT", defaultPlaylistLimit),
+		StickerID:       envStr("STICKER_ID", defaultStickerID),
+		SupportChannel:  envStr("SUPPORT_CHANNEL", defaultSupportChannel),
+		SupportChat:     envStr("SUPPORT_CHAT", defaultSupportChat),
+		AutoLeave:       envBool("AUTO_LEAVE", defaultAutoLeave),
+		AutoEnd:         envBool("AUTO_END", defaultAutoEnd),
+		ThumbGen:        envBool("THUMB_GEN", defaultThumbGen),
+		VideoPlay:       envBool("VIDEO_PLAY", defaultVideoPlay),
+		LangCode:        envStr("LANG_CODE", defaultLangCode),
+		DefaultThumb:    envStr("DEFAULT_THUMB", defaultThumbURL),
+		PingImg:         envStr("PING_IMG", defaultPingImg),
 		StartImg:        strings.Fields(os.Getenv("START_IMG")),
 		StartVideo:      strings.Fields(os.Getenv("START_VIDEO")),
-		CacheID:         envInt64("CACHE_ID", 0),
-		OpusDLURL:       strings.TrimRight(strings.TrimSpace(os.Getenv("OPUSDL_URL")), "/"),
-		APIRace:         maxInt(1, envInt("API_RACE", 3)),
-		APITotalTimeout: maxInt(5, envInt("API_TOTAL_TIMEOUT", 60)),
-		UseAPI:          envBool("USE_API", true),
-		RichStart:       os.Getenv("RICH_START") != "0",
-		RichHelp:        os.Getenv("RICH_HELP") != "0",
-		RichQueue:       os.Getenv("RICH_QUEUE") != "0",
-		RichQuote:       os.Getenv("RICH_QUOTE") != "0",
-		RichTimerGap:    maxInt(3, envInt("RICH_TIMER_GAP", 12)),
-		Port:            envStr("PORT", "8000"),
+		APIRace:         maxInt(1, envInt("API_RACE", defaultAPIRace)),
+		APITotalTimeout: maxInt(5, envInt("API_TOTAL_TIMEOUT", defaultAPITotalTimeout)),
+		UseAPI:          envBool("USE_API", defaultUseAPI),
+		RichStart:       envBoolDefault("RICH_START", defaultRichStart),
+		RichHelp:        envBoolDefault("RICH_HELP", defaultRichHelp),
+		RichQueue:       envBoolDefault("RICH_QUEUE", defaultRichQueue),
+		RichQuote:       envBoolDefault("RICH_QUOTE", defaultRichQuote),
+		RichTimerGap:    maxInt(3, envInt("RICH_TIMER_GAP", defaultRichTimerGap)),
+		Port:            envStr("PORT", defaultPort),
 	}
 
 	for _, u := range strings.Fields(os.Getenv("COOKIES_URL")) {
@@ -173,6 +205,14 @@ func envBool(key string, def bool) bool {
 		return strings.EqualFold(v, "true") || v == "1"
 	}
 	return def
+}
+
+func envBoolDefault(key string, def bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	return v != "0" && !strings.EqualFold(v, "false")
 }
 
 func parseInt64List(raw string) []int64 {

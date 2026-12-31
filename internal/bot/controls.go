@@ -372,7 +372,7 @@ func (a *App) cbControls(b *gotgbot.Bot, ctx *ext.Context) error {
 			_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["play_already_paused"], ShowAlert: true})
 			return nil
 		}
-		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"], ShowAlert: true})
+		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"]})
 		_, _ = a.Calls.Pause(bg, targetChat)
 		if qAction {
 			kb := ui.QueueMarkup(targetChat, l["paused"], false)
@@ -391,7 +391,7 @@ func (a *App) cbControls(b *gotgbot.Bot, ctx *ext.Context) error {
 			_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["play_not_paused"], ShowAlert: true})
 			return nil
 		}
-		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"], ShowAlert: true})
+		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"]})
 		_, _ = a.Calls.Resume(bg, targetChat)
 		if qAction {
 			kb := ui.QueueMarkup(targetChat, l["playing"], true)
@@ -406,7 +406,7 @@ func (a *App) cbControls(b *gotgbot.Bot, ctx *ext.Context) error {
 		_, _, _ = b.EditMessageReplyMarkup(&gotgbot.EditMessageReplyMarkupOpts{ChatId: chatID, MessageId: msgID, ReplyMarkup: kb})
 
 	case "skip":
-		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"], ShowAlert: true})
+		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"]})
 		a.PlayNext(bg, targetChat)
 		_, _ = b.SendMessage(chatID, lang.Fmt(l["play_skipped"], userMention), &gotgbot.SendMessageOpts{ParseMode: "HTML"})
 		_, _ = b.DeleteMessage(chatID, msgID, nil)
@@ -422,7 +422,7 @@ func (a *App) cbControls(b *gotgbot.Bot, ctx *ext.Context) error {
 			_, _ = cq.Answer(b, nil)
 			return nil
 		}
-		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"], ShowAlert: true})
+		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"]})
 		if cur := a.Queue.GetCurrent(targetChat); cur != nil && cur.MessageID != 0 {
 			_, _ = b.DeleteMessage(targetChat, cur.MessageID, nil)
 		}
@@ -433,16 +433,16 @@ func (a *App) cbControls(b *gotgbot.Bot, ctx *ext.Context) error {
 		if err != nil {
 			return nil
 		}
-		if item.FilePath == "" {
+		if item.GetFilePath() == "" {
 			if p, dlErr := a.YT.Download(bg, item.ID, item.Video); dlErr == nil {
-				item.FilePath = p
+				item.SetFilePath(p)
 			}
 		}
 		item.MessageID = nextMsg.MessageId
 		_ = a.PlayMedia(bg, targetChat, nextMsg.MessageId, item, 0)
 
 	case "replay":
-		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"], ShowAlert: true})
+		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"]})
 		if cur := a.Queue.GetCurrent(targetChat); cur != nil {
 			cur.User = userMention
 		}
@@ -471,7 +471,7 @@ func (a *App) cbControls(b *gotgbot.Bot, ctx *ext.Context) error {
 		_, _ = cq.Answer(b, nil)
 
 	case "stop":
-		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"], ShowAlert: true})
+		_, _ = cq.Answer(b, &gotgbot.AnswerCallbackQueryOpts{Text: l["processing"]})
 		a.StopChat(bg, targetChat)
 		_, _ = b.SendMessage(chatID, lang.Fmt(l["play_stopped"], userMention), &gotgbot.SendMessageOpts{ParseMode: "HTML"})
 		_, _ = b.DeleteMessage(chatID, msgID, nil)
@@ -529,6 +529,9 @@ func (a *App) cbHelp(b *gotgbot.Bot, ctx *ext.Context) error {
 			}
 		}
 		text = l["help_"+args[1]]
+		if text == "" {
+			text = l["help_menu"]
+		}
 		mk = ui.HelpMarkup(l, true, page)
 	}
 

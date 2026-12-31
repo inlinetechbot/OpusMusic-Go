@@ -3,6 +3,7 @@ package queue
 import "sync"
 
 type Item struct {
+	mu          sync.RWMutex
 	ID          string
 	ChannelName string
 	Duration    string
@@ -17,6 +18,48 @@ type Item struct {
 	ViewCount   string
 	Video       bool
 	IsStream    bool
+}
+
+func (it *Item) GetFilePath() string {
+	if it == nil {
+		return ""
+	}
+	it.mu.RLock()
+	defer it.mu.RUnlock()
+	return it.FilePath
+}
+
+func (it *Item) SetFilePath(p string) {
+	if it == nil {
+		return
+	}
+	it.mu.Lock()
+	it.FilePath = p
+	it.mu.Unlock()
+}
+
+func (it *Item) Clone() *Item {
+	if it == nil {
+		return nil
+	}
+	it.mu.RLock()
+	defer it.mu.RUnlock()
+	return &Item{
+		ID:          it.ID,
+		ChannelName: it.ChannelName,
+		Duration:    it.Duration,
+		DurationSec: it.DurationSec,
+		Title:       it.Title,
+		URL:         it.URL,
+		FilePath:    it.FilePath,
+		MessageID:   it.MessageID,
+		Time:        it.Time,
+		Thumbnail:   it.Thumbnail,
+		User:        it.User,
+		ViewCount:   it.ViewCount,
+		Video:       it.Video,
+		IsStream:    it.IsStream,
+	}
 }
 
 type Manager struct {

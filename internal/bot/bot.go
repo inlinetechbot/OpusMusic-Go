@@ -53,11 +53,17 @@ type App struct {
 
 	plMu           sync.Mutex
 	preloadState   map[int64]*preloadSession
+	preloadBusy    map[int64]bool
+	preloadMeta    map[string]*queue.Item
 	playlistCache  map[string][]preloadSong
 	jreqMu         sync.Mutex
 	jreqPending    map[string]*jreqEntry
 	reloadMu       sync.Mutex
 	reloadCooldown map[int64]time.Time
+	playLocksMu    sync.Mutex
+	playLocks      map[int64]*sync.Mutex
+	inChatMu       sync.RWMutex
+	inChatCache    map[int64]time.Time
 }
 
 func NewApp(
@@ -84,12 +90,18 @@ func NewApp(
 		apUsed:         make(map[int64]map[string]bool),
 		apFailStreak:   make(map[int64]int),
 		preloadState:   make(map[int64]*preloadSession),
+		preloadBusy:    make(map[int64]bool),
+		preloadMeta:    make(map[string]*queue.Item),
 		playlistCache:  make(map[string][]preloadSong),
 		jreqPending:    make(map[string]*jreqEntry),
 		reloadCooldown: make(map[int64]time.Time),
+		playLocks:      make(map[int64]*sync.Mutex),
+		inChatCache:    make(map[int64]time.Time),
 	}
 	app.Rich = ui.NewRich(cfg, b, func(chatID int64) bool {
 		return app.DB.IsAutoPlay(context.Background(), chatID)
+	}, func(chatID int64) string {
+		return cm.GetFilter(chatID)
 	})
 	cm.SetStreamEndHandler(func(chatID int64) {
 		app.onStreamEnded(chatID)
@@ -113,6 +125,7 @@ func (a *App) RegisterHandlers(d *ext.Dispatcher) {
 	regCmds([]string{"seek", "seekback"}, a.handleSeek)
 	regCmds([]string{"loop"}, a.handleLoop)
 	regCmds([]string{"queue", "playing"}, a.handleQueue)
+	regCmds([]string{"filter", "filters"}, a.handleFilters)
 
 	// Automation & Playlists
 	regCmds([]string{"autoplay", "ap"}, a.handleAutoplay)
@@ -150,6 +163,7 @@ func (a *App) RegisterHandlers(d *ext.Dispatcher) {
 	d.AddHandler(handlers.NewCallback(callbackquery.Equal("source_menu"), a.cbSourceMenu))
 	d.AddHandler(handlers.NewCallback(callbackquery.Equal("source_back"), a.cbSourceBack))
 	d.AddHandler(handlers.NewCallback(callbackquery.Prefix("preload "), a.cbPreload))
+	d.AddHandler(handlers.NewCallback(callbackquery.Prefix("filters "), a.cbFilters))
 	d.AddHandler(handlers.NewCallback(callbackquery.Prefix("welcome_toggle "), a.cbWelcomeToggle))
 	d.AddHandler(handlers.NewCallback(callbackquery.Prefix("jreq "), a.cbJoinRequest))
 
@@ -172,22 +186,41 @@ func (a *App) StartBackgroundTasks(ctx context.Context) {
 
 // ── Playback Core ────────────────────────────────────────────────────────────
 
+func (a *App) playMu(chatID int64) *sync.Mutex {
+	a.playLocksMu.Lock()
+	defer a.playLocksMu.Unlock()
+	lk, ok := a.playLocks[chatID]
+	if !ok {
+		lk = &sync.Mutex{}
+		a.playLocks[chatID] = lk
+	}
+	return lk
+}
+
 func (a *App) PlayMedia(ctx context.Context, chatID, msgID int64, item *queue.Item, seekSec int) error {
+	lk := a.playMu(chatID)
+	lk.Lock()
+	defer lk.Unlock()
+	return a.playMediaLocked(ctx, chatID, msgID, item, seekSec)
+}
+
+func (a *App) playMediaLocked(ctx context.Context, chatID, msgID int64, item *queue.Item, seekSec int) error {
 	l := a.Lang.Get(a.DB.GetLang(ctx, chatID))
-	if item.FilePath == "" {
+	fp := item.GetFilePath()
+	if fp == "" {
 		a.editText(chatID, msgID, lang.Fmt(l["error_no_file"], a.Cfg.SupportChat), nil)
-		a.PlayNext(ctx, chatID)
+		a.playNextLocked(ctx, chatID)
 		return fmt.Errorf("missing file path")
 	}
 
-	if err := a.Calls.PlayStream(ctx, chatID, item.FilePath, item.Video, seekSec); err != nil {
+	if err := a.Calls.PlayStream(ctx, chatID, fp, item.Video, seekSec); err != nil {
 		errMsg := err.Error()
 		switch {
 		case strings.Contains(errMsg, "NO_ACTIVE_CALL") || strings.Contains(errMsg, "GROUPCALL"):
-			a.StopChat(ctx, chatID)
+			a.stopChatLocked(ctx, chatID)
 			a.editText(chatID, msgID, l["error_no_call"], nil)
 		default:
-			a.StopChat(ctx, chatID)
+			a.stopChatLocked(ctx, chatID)
 			a.editText(chatID, msgID, l["error_tg_server"], nil)
 		}
 		return err
@@ -220,6 +253,13 @@ func (a *App) PlayMedia(ctx context.Context, chatID, msgID int64, item *queue.It
 }
 
 func (a *App) Replay(ctx context.Context, chatID int64) {
+	lk := a.playMu(chatID)
+	lk.Lock()
+	defer lk.Unlock()
+	a.replayLocked(ctx, chatID)
+}
+
+func (a *App) replayLocked(ctx context.Context, chatID int64) {
 	if !a.DB.GetCall(chatID) {
 		return
 	}
@@ -233,16 +273,23 @@ func (a *App) Replay(ctx context.Context, chatID int64) {
 		return
 	}
 	item.MessageID = sent.MessageId
-	_ = a.PlayMedia(ctx, chatID, sent.MessageId, item, 0)
+	_ = a.playMediaLocked(ctx, chatID, sent.MessageId, item, 0)
 }
 
 func (a *App) PlayNext(ctx context.Context, chatID int64) {
+	lk := a.playMu(chatID)
+	lk.Lock()
+	defer lk.Unlock()
+	a.playNextLocked(ctx, chatID)
+}
+
+func (a *App) playNextLocked(ctx context.Context, chatID int64) {
 	current := a.Queue.GetCurrent(chatID)
 	a.recordTrackForAutoplay(chatID, current)
 
 	if lp := a.DB.GetLoop(chatID); lp > 0 {
 		a.DB.SetLoop(chatID, lp-1)
-		a.Replay(ctx, chatID)
+		a.replayLocked(ctx, chatID)
 		return
 	}
 
@@ -255,12 +302,12 @@ func (a *App) PlayNext(ctx context.Context, chatID int64) {
 
 	next := a.Queue.PopNext(chatID)
 	if next == nil {
-		a.StopChat(ctx, chatID)
+		a.stopChatLocked(ctx, chatID)
 		return
 	}
 
 	if next.MessageID != 0 {
-		_, _ = a.Bot.DeleteMessage(chatID, next.MessageID, nil)
+		go a.Bot.DeleteMessage(chatID, next.MessageID, nil)
 		next.MessageID = 0
 	}
 
@@ -269,23 +316,30 @@ func (a *App) PlayNext(ctx context.Context, chatID int64) {
 	if err != nil {
 		return
 	}
-	if next.FilePath == "" {
+	if next.GetFilePath() == "" {
 		path, dlErr := a.YT.Download(ctx, next.ID, next.Video)
 		if dlErr != nil || path == "" {
 			a.editText(chatID, sent.MessageId, lang.Fmt(l["error_no_file"], a.Cfg.SupportChat), nil)
-			a.PlayNext(ctx, chatID)
+			a.playNextLocked(ctx, chatID)
 			return
 		}
-		next.FilePath = path
+		next.SetFilePath(path)
 	}
 	next.MessageID = sent.MessageId
-	_ = a.PlayMedia(ctx, chatID, sent.MessageId, next, 0)
+	_ = a.playMediaLocked(ctx, chatID, sent.MessageId, next, 0)
 	if a.isPreloadActive(chatID) {
 		a.kickPrefetch(chatID)
 	}
 }
 
 func (a *App) StopChat(ctx context.Context, chatID int64) {
+	lk := a.playMu(chatID)
+	lk.Lock()
+	defer lk.Unlock()
+	a.stopChatLocked(ctx, chatID)
+}
+
+func (a *App) stopChatLocked(ctx context.Context, chatID int64) {
 	a.stopPreload(chatID)
 	a.Rich.ClearPlayer(chatID)
 	a.Calls.Stop(ctx, chatID)
@@ -293,13 +347,17 @@ func (a *App) StopChat(ctx context.Context, chatID int64) {
 
 func (a *App) onStreamEnded(chatID int64) {
 	ctx := context.Background()
+	lk := a.playMu(chatID)
+	lk.Lock()
 	finished := a.Queue.GetCurrent(chatID)
 	looping := a.DB.GetLoop(chatID) > 0
+	a.playNextLocked(ctx, chatID)
+	lk.Unlock()
 
-	a.PlayNext(ctx, chatID)
-
-	if finished != nil && !looping && finished.FilePath != "" {
-		calls.ScheduleCleanup(finished.FilePath)
+	if finished != nil && !looping {
+		if fp := finished.GetFilePath(); fp != "" {
+			calls.ScheduleCleanup(fp)
+		}
 	}
 }
 
@@ -347,12 +405,12 @@ func (a *App) updateTimerLoop(ctx context.Context) {
 				played := item.Time
 				remaining := max(item.DurationSec-played, 0)
 
-				// Zero-gap prefetch when 30s left
-				if remaining <= 30 {
-					if next := a.Queue.PeekNext(chatID); next != nil && next.FilePath == "" {
+				// Zero-gap prefetch when 35s left
+				if remaining <= 35 {
+					if next := a.Queue.PeekNext(chatID); next != nil && next.GetFilePath() == "" {
 						go func(it *queue.Item) {
-							if p, err := a.YT.Download(context.Background(), it.ID, it.Video); err == nil {
-								it.FilePath = p
+							if p, err := a.YT.Download(context.Background(), it.ID, it.Video); err == nil && p != "" {
+								it.SetFilePath(p)
 							}
 						}(next)
 					}
