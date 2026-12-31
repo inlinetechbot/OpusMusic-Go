@@ -265,8 +265,8 @@ func (a *App) ensureAssistantInChat(ctx context.Context, msg *gotgbot.Message, l
 	member, err := a.Bot.GetChatMember(msg.Chat.Id, acc.Self.ID, nil)
 	if err == nil {
 		st := member.GetStatus()
-		if st == "kicked" || st == "restricted" {
-			if _, unbanErr := a.Bot.UnbanChatMember(msg.Chat.Id, acc.Self.ID, nil); unbanErr != nil {
+		if st == "kicked" {
+			if _, unbanErr := a.Bot.UnbanChatMember(msg.Chat.Id, acc.Self.ID, &gotgbot.UnbanChatMemberOpts{OnlyIfBanned: true}); unbanErr != nil {
 				uname := ""
 				if acc.Self.Username != "" {
 					uname = "@" + acc.Self.Username
@@ -276,8 +276,13 @@ func (a *App) ensureAssistantInChat(ctx context.Context, msg *gotgbot.Message, l
 				), &gotgbot.SendMessageOpts{ParseMode: "HTML"})
 				return false
 			}
+			// Re-invite after unbanning
+			st = "left"
 		}
 		if st != "left" && st != "kicked" {
+			if rErr := acc.ResolveChat(msg.Chat.Id); rErr != nil && msg.Chat.Username != "" {
+				_, _ = acc.App.ResolveUsername(msg.Chat.Username)
+			}
 			a.inChatMu.Lock()
 			a.inChatCache[msg.Chat.Id] = time.Now()
 			a.inChatMu.Unlock()
@@ -306,8 +311,9 @@ func (a *App) ensureAssistantInChat(ctx context.Context, msg *gotgbot.Message, l
 
 	if joinErr := acc.JoinChat(invite); joinErr != nil {
 		if strings.Contains(joinErr.Error(), "INVITE_REQUEST_SENT") {
-			time.Sleep(500 * time.Millisecond)
+			time.Sleep(600 * time.Millisecond)
 			_, _ = a.Bot.ApproveChatJoinRequest(msg.Chat.Id, acc.Self.ID, nil)
+			time.Sleep(500 * time.Millisecond)
 		} else {
 			if invMsg != nil {
 				a.editText(msg.Chat.Id, invMsg.MessageId, lang.Fmt(l["play_invite_error"], joinErr.Error()), nil)
@@ -318,7 +324,9 @@ func (a *App) ensureAssistantInChat(ctx context.Context, msg *gotgbot.Message, l
 	if invMsg != nil {
 		go a.Bot.DeleteMessage(msg.Chat.Id, invMsg.MessageId, nil)
 	}
-	acc.ResolveChat(msg.Chat.Id)
+	if rErr := acc.ResolveChat(msg.Chat.Id); rErr != nil && msg.Chat.Username != "" {
+		_, _ = acc.App.ResolveUsername(msg.Chat.Username)
+	}
 	a.inChatMu.Lock()
 	a.inChatCache[msg.Chat.Id] = time.Now()
 	a.inChatMu.Unlock()

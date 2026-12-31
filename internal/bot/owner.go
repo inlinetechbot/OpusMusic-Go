@@ -25,14 +25,7 @@ import (
 
 var (
 	startReactions = []string{"🎵", "✨", "💎", "🎶", "👑", "🌟", "🎼", "💫", "🎧"}
-	loadingFrames  = []string{
-		"░░░░░░░░░░  <b>Connecting...</b>",
-		"███░░░░░░░  <b>Loading modules...</b>",
-		"██████░░░░  <b>Syncing audio engine...</b>",
-		"█████████░  <b>Almost ready...</b>",
-		"██████████  <b>✦ Welcome to %s ✦</b>",
-	}
-	bcastMu sync.Mutex
+	bcastMu        sync.Mutex
 )
 
 func (a *App) randomStartImg() string {
@@ -72,27 +65,6 @@ func (a *App) handleStart(b *gotgbot.Bot, ctx *ext.Context) error {
 		Reaction: []gotgbot.ReactionType{gotgbot.ReactionTypeEmoji{Emoji: startReactions[rand.Intn(len(startReactions))]}},
 		IsBig:    true,
 	})
-
-	if private {
-		botName := html.EscapeString(b.FirstName)
-		if lMsg, err := msg.Reply(b, loadingFrames[0], &gotgbot.SendMessageOpts{ParseMode: "HTML"}); err == nil {
-			for _, f := range loadingFrames[1:] {
-				time.Sleep(350 * time.Millisecond)
-				a.editText(msg.Chat.Id, lMsg.MessageId, strings.ReplaceAll(f, "%s", botName), nil)
-			}
-			time.Sleep(400 * time.Millisecond)
-			_, _ = b.DeleteMessage(msg.Chat.Id, lMsg.MessageId, nil)
-		}
-
-		if a.Cfg.StickerID != "" {
-			go func() {
-				if stMsg, err := b.SendSticker(msg.Chat.Id, gotgbot.InputFileByID(a.Cfg.StickerID), nil); err == nil {
-					time.Sleep(2 * time.Second)
-					_, _ = b.DeleteMessage(msg.Chat.Id, stMsg.MessageId, nil)
-				}
-			}()
-		}
-	}
 
 	botLink := html.EscapeString(b.FirstName)
 	if b.Username != "" {

@@ -62,6 +62,11 @@ func startAssistant(num int, cfg *config.Config, sessionStr string) (*Assistant,
 
 	slog.Info("Assistant started", "num", num, "id", me.ID, "username", me.Username)
 
+	// Warm up in-memory peer cache so existing supergroups resolve immediately on /play.
+	go func() {
+		_, _ = client.GetDialogs()
+	}()
+
 	return &Assistant{
 		Num:             num,
 		App:             client,
@@ -124,8 +129,13 @@ func (a *Assistant) LeaveChat(chatID int64) error {
 	return a.App.LeaveChannel(chatID)
 }
 
-func (a *Assistant) ResolveChat(chatID int64) {
-	_, _ = a.App.ResolvePeer(chatID)
+func (a *Assistant) ResolveChat(chatID int64) error {
+	if _, err := a.App.ResolvePeer(chatID); err == nil {
+		return nil
+	}
+	_, _ = a.App.GetDialogs()
+	_, err := a.App.ResolvePeer(chatID)
+	return err
 }
 
 func (a *Assistant) GetGroupParticipantsCount(chatID int64) (int, error) {

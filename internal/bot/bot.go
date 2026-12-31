@@ -220,9 +220,12 @@ func (a *App) playMediaLocked(ctx context.Context, chatID, msgID int64, item *qu
 		errMsg := err.Error()
 		slog.Warn("PlayStream failed", "chat_id", chatID, "track_id", item.ID, "error", errMsg)
 		switch {
-		case strings.Contains(errMsg, "NO_ACTIVE_CALL") || strings.Contains(errMsg, "GROUPCALL"):
+		case strings.Contains(errMsg, "NO_ACTIVE_CALL") || strings.Contains(errMsg, "GROUPCALL_INVALID"):
 			a.stopChatLocked(ctx, chatID)
 			a.editText(chatID, msgID, l["error_no_call"], nil)
+		case strings.Contains(errMsg, "GROUPCALL_FORBIDDEN") || strings.Contains(errMsg, "GROUPCALL_ANONYMOUS_FORBIDDEN"):
+			a.stopChatLocked(ctx, chatID)
+			a.editText(chatID, msgID, "❌ <b>Assistant cannot join this Voice Chat.</b>\n\nPlease make sure the assistant is in the group, not banned from the Voice Chat, and allowed to speak.", nil)
 		default:
 			// If more tracks are queued or preload is active, skip this bad track instead of leaving VC.
 			if a.Queue.PeekNext(chatID) != nil || a.isPreloadActive(chatID) {

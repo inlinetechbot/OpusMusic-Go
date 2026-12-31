@@ -420,7 +420,13 @@ func (m *Manager) getInputGroupCall(acc *Assistant, chatID int64, forceRefresh b
 
 	peer, err := acc.App.ResolvePeer(chatID)
 	if err != nil {
-		return nil, err
+		// Refresh dialogs once in case MemorySession cache doesn't have this supergroup yet.
+		_, _ = acc.App.GetDialogs()
+		peer, err = acc.App.ResolvePeer(chatID)
+		if err != nil {
+			slog.Warn("ResolvePeer failed for group call", "chat_id", chatID, "error", err)
+			return nil, err
+		}
 	}
 	switch p := peer.(type) {
 	case *tg.InputPeerChannel:
@@ -429,9 +435,13 @@ func (m *Manager) getInputGroupCall(acc *Assistant, chatID int64, forceRefresh b
 			AccessHash: p.AccessHash,
 		})
 		if err != nil {
+			slog.Warn("ChannelsGetFullChannel failed", "chat_id", chatID, "error", err)
 			return nil, err
 		}
 		if cf, ok := full.FullChat.(*tg.ChannelFull); ok && cf.Call != nil {
+			if obj, ok := cf.Call.(*tg.InputGroupCallObj); !ok || obj == nil || obj.ID == 0 {
+				return nil, errors.New("NO_ACTIVE_CALL")
+			}
 			acc.mu.Lock()
 			acc.inputGroupCalls[chatID] = cf.Call
 			acc.mu.Unlock()
@@ -440,15 +450,20 @@ func (m *Manager) getInputGroupCall(acc *Assistant, chatID int64, forceRefresh b
 	case *tg.InputPeerChat:
 		full, err := acc.App.MessagesGetFullChat(p.ChatID)
 		if err != nil {
+			slog.Warn("MessagesGetFullChat failed", "chat_id", chatID, "error", err)
 			return nil, err
 		}
 		if cf, ok := full.FullChat.(*tg.ChatFullObj); ok && cf.Call != nil {
+			if obj, ok := cf.Call.(*tg.InputGroupCallObj); !ok || obj == nil || obj.ID == 0 {
+				return nil, errors.New("NO_ACTIVE_CALL")
+			}
 			acc.mu.Lock()
 			acc.inputGroupCalls[chatID] = cf.Call
 			acc.mu.Unlock()
 			return cf.Call, nil
 		}
 	}
+	slog.Warn("No active group call on chat", "chat_id", chatID)
 	return nil, errors.New("NO_ACTIVE_CALL")
 }
 
@@ -559,23 +574,28 @@ func (m *Manager) PlayStream(ctx context.Context, chatID int64, filePath string,
 		return err
 	}
 
-	joinCall := func(call tg.InputGroupCall) (tg.Updates, error) {
+	joinCall := func(call tg.InputGroupCall, joinAs tg.InputPeer) (tg.Updates, error) {
 		return acc.App.PhoneJoinGroupCall(&tg.PhoneJoinGroupCallParams{
 			Muted:        false,
 			VideoStopped: !video,
 			Call:         call,
-			JoinAs: &tg.InputPeerUser{
-				UserID:     acc.Self.ID,
-				AccessHash: acc.Self.AccessHash,
-			},
-			Params: &tg.DataJson{Data: jsonParams},
+			JoinAs:       joinAs,
+			Params:       &tg.DataJson{Data: jsonParams},
 		})
 	}
 
-	updates, err := joinCall(inputCall)
-	if err != nil && (strings.Contains(err.Error(), "GROUPCALL_INVALID") || strings.Contains(err.Error(), "GROUPCALL_FORBIDDEN") || strings.Contains(err.Error(), "GROUPCALL_JOIN_MISSING")) {
+	updates, err := joinCall(inputCall, &tg.InputPeerSelf{})
+	if err != nil && (strings.Contains(err.Error(), "GROUPCALL_INVALID") || strings.Contains(err.Error(), "GROUPCALL_JOIN_MISSING") || strings.Contains(err.Error(), "GROUPCALL_ANONYMOUS_FORBIDDEN")) {
 		if freshCall, refreshErr := m.getInputGroupCall(acc, chatID, true); refreshErr == nil {
-			updates, err = joinCall(freshCall)
+			updates, err = joinCall(freshCall, &tg.InputPeerSelf{})
+		}
+	}
+	if err != nil && acc.Self != nil && (strings.Contains(err.Error(), "JOIN_AS") || strings.Contains(err.Error(), "PEER_ID_INVALID")) {
+		if freshCall, refreshErr := m.getInputGroupCall(acc, chatID, false); refreshErr == nil {
+			updates, err = joinCall(freshCall, &tg.InputPeerUser{
+				UserID:     acc.Self.ID,
+				AccessHash: acc.Self.AccessHash,
+			})
 		}
 	}
 	if err != nil {

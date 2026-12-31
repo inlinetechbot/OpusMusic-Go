@@ -518,8 +518,6 @@ func (r *RichManager) playerBlocks(chatID int64, st *playerState, status string,
 		})
 	}
 
-	blocks = append(blocks, gotgbot.InputRichBlockDivider{})
-
 	top := status
 	if top == "" && st.duration > 0 {
 		top = ProgressBar(st.played, st.duration, 12)
@@ -766,7 +764,6 @@ func (r *RichManager) menuBlocks(st *menuState, markup *gotgbot.InlineKeyboardMa
 	} else {
 		blocks = append(blocks, paragraphBlocks(st.caption, r.cfg.RichQuote)...)
 	}
-	blocks = append(blocks, gotgbot.InputRichBlockDivider{})
 	blocks = append(blocks, r.markupToBlocks(markup)...)
 	blocks = append(blocks, cherryFooterBlock())
 	return blocks, files
@@ -783,25 +780,40 @@ func (r *RichManager) SendMenu(chatID int64, photo, video, captionHTML string, m
 		merge:   merge,
 	}
 
-	tryOrder := []bool{false}
+	type mediaMode int
+	const (
+		modeVideo mediaMode = iota
+		modePhoto
+		modeTextOnly
+	)
+	modes := []mediaMode{modePhoto, modeTextOnly}
 	if video != "" {
-		tryOrder = []bool{true, false}
+		modes = []mediaMode{modeVideo, modePhoto, modeTextOnly}
+	} else if photo == "" {
+		modes = []mediaMode{modeTextOnly}
 	}
+
 	var sent *gotgbot.Message
-	for _, useVid := range tryOrder {
-		if !useVid {
-			st.video = ""
+	for _, mode := range modes {
+		cur := *st
+		switch mode {
+		case modePhoto:
+			cur.video = ""
+		case modeTextOnly:
+			cur.video = ""
+			cur.photo = ""
 		}
-		blocks, files := r.menuBlocks(st, markup)
+		blocks, files := r.menuBlocks(&cur, markup)
 		richMsg := gotgbot.InputRichMessage{Blocks: blocks}
 		m, err := r.sendRich(chatID, richMsg)
 		closeFiles(files)
 		if err == nil {
 			sent = m
-			r.cachePhotoFileID(photo, m)
+			*st = cur
+			r.cachePhotoFileID(cur.photo, m)
 			break
 		}
-		slog.Warn("Rich SendMenu attempt failed", "chat_id", chatID, "video", useVid, "error", err)
+		slog.Warn("Rich SendMenu attempt failed", "chat_id", chatID, "mode", mode, "error", err)
 	}
 	if sent == nil {
 		return 0, false
@@ -929,28 +941,38 @@ type TableRow struct {
 }
 
 // SendStartCard renders the /start welcome message with clean free Bot API 10.1+ blocks
-// (Media + SectionHeading + PullQuotation + ExpandableBlockQuotation + Divider + Buttons + Footer).
+// (Media + SectionHeading + PullQuotation + BlockQuotation + Buttons + Footer).
 func (r *RichManager) SendStartCard(chatID int64, photo, video, heading, pullQuote, detailsHTML, hintHTML string, markup *gotgbot.InlineKeyboardMarkup) bool {
 	if !r.cfg.RichStart {
 		return false
 	}
-	tryOrder := []bool{false}
+
+	type mediaMode int
+	const (
+		modeVideo mediaMode = iota
+		modePhoto
+		modeTextOnly
+	)
+	modes := []mediaMode{modePhoto, modeTextOnly}
 	if video != "" {
-		tryOrder = []bool{true, false}
+		modes = []mediaMode{modeVideo, modePhoto, modeTextOnly}
+	} else if photo == "" {
+		modes = []mediaMode{modeTextOnly}
 	}
 
 	var sent *gotgbot.Message
-	for _, useVid := range tryOrder {
+	for _, mode := range modes {
 		var blocks []gotgbot.InputRichBlock
 		var files []*os.File
-		if useVid && video != "" {
+		switch mode {
+		case modeVideo:
 			if f, fh := r.inputFileFromRef(video); f != nil {
 				blocks = append(blocks, gotgbot.InputRichBlockVideo{Video: gotgbot.InputMediaVideo{Media: f}})
 				if fh != nil {
 					files = append(files, fh)
 				}
 			}
-		} else if photo != "" {
+		case modePhoto:
 			if f, fh := r.inputFileFromRef(photo); f != nil {
 				blocks = append(blocks, gotgbot.InputRichBlockPhoto{Photo: gotgbot.InputMediaPhoto{Media: f}})
 				if fh != nil {
@@ -971,12 +993,11 @@ func (r *RichManager) SendStartCard(chatID int64, photo, video, heading, pullQuo
 			})
 		}
 		if detailsHTML != "" {
-			blocks = append(blocks, quoteBlocks(detailsHTML, true, r.cfg.RichQuote)...)
+			blocks = append(blocks, quoteBlocks(detailsHTML, false, r.cfg.RichQuote)...)
 		}
 		if hintHTML != "" {
 			blocks = append(blocks, plainBlocks(hintHTML)...)
 		}
-		blocks = append(blocks, gotgbot.InputRichBlockDivider{})
 		blocks = append(blocks, r.markupToBlocks(markup)...)
 		blocks = append(blocks, cherryFooterBlock())
 
@@ -984,23 +1005,27 @@ func (r *RichManager) SendStartCard(chatID int64, photo, video, heading, pullQuo
 		closeFiles(files)
 		if err == nil {
 			sent = m
-			r.cachePhotoFileID(photo, m)
+			if mode == modePhoto {
+				r.cachePhotoFileID(photo, m)
+			}
 			break
 		}
-		slog.Warn("Rich SendStartCard attempt failed", "chat_id", chatID, "video", useVid, "error", err)
+		slog.Warn("Rich SendStartCard attempt failed", "chat_id", chatID, "mode", mode, "error", err)
 	}
 	return sent != nil
 }
 
 // SendTableCard sends a structured Rich Table message using free Bot API 10.1+ blocks
-// (Photo + Heading + Table + PullQuote + Divider + Buttons + Footer).
+// (Photo + Heading + Table + PullQuote + Buttons + Footer).
 func (r *RichManager) SendTableCard(chatID, placeholderMsgID int64, photo, heading, col1, col2 string, rows []TableRow, quote string, markup *gotgbot.InlineKeyboardMarkup) bool {
 	var blocks []gotgbot.InputRichBlock
 	var files []*os.File
 	defer closeFiles(files)
 
+	hasPhoto := false
 	if photo != "" {
 		if f, fh := r.inputFileFromRef(photo); f != nil {
+			hasPhoto = true
 			blocks = append(blocks, gotgbot.InputRichBlockPhoto{
 				Photo: gotgbot.InputMediaPhoto{Media: f},
 			})
@@ -1039,7 +1064,6 @@ func (r *RichManager) SendTableCard(chatID, placeholderMsgID int64, photo, headi
 			Credit: gotgbot.RichTextString(CherryBotName),
 		})
 	}
-	blocks = append(blocks, gotgbot.InputRichBlockDivider{})
 	blocks = append(blocks, r.markupToBlocks(markup)...)
 	blocks = append(blocks, cherryFooterBlock())
 
@@ -1052,7 +1076,11 @@ func (r *RichManager) SendTableCard(chatID, placeholderMsgID int64, photo, headi
 		_, _ = r.bot.DeleteMessage(chatID, placeholderMsgID, nil)
 	}
 	sent, err := r.sendRich(chatID, richMsg)
+	if err != nil && hasPhoto {
+		sent, err = r.sendRich(chatID, gotgbot.InputRichMessage{Blocks: blocks[1:]})
+	}
 	if err != nil {
+		slog.Warn("Rich SendTableCard failed", "chat_id", chatID, "error", err)
 		return false
 	}
 	r.cachePhotoFileID(photo, sent)
@@ -1116,7 +1144,6 @@ func (r *RichManager) SendQueued(chatID, placeholderMsgID int64, pos int, item *
 		blocks = append(blocks, quoteBlocks(strings.Join(lines, "\n"), true, r.cfg.RichQuote)...)
 	}
 
-	blocks = append(blocks, gotgbot.InputRichBlockDivider{})
 	playNow := strOr(l, "play_now", "Play Now")
 	closeTxt := strOr(l, "close", "Close")
 	blocks = append(blocks, gotgbot.InputRichBlockButtons{

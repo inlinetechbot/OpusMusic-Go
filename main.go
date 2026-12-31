@@ -66,7 +66,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	b, err := gotgbot.NewBot(cfg.BotToken, nil)
+	b, err := gotgbot.NewBot(cfg.BotToken, &gotgbot.BotOpts{
+		BotClient: &gotgbot.BaseBotClient{
+			Client: http.Client{Timeout: 25 * time.Second},
+			DefaultRequestOpts: &gotgbot.RequestOpts{
+				Timeout: 15 * time.Second,
+			},
+		},
+	})
 	if err != nil {
 		slog.Error("Failed to start bot client", "error", err)
 		os.Exit(1)
