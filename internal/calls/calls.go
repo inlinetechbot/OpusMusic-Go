@@ -21,10 +21,11 @@ import (
 const (
 	connectTimeout     = 20 * time.Second
 	cleanupDelay       = 30 * time.Minute
-	minStreamAgeForEnd = 900 * time.Millisecond
+	minStreamAgeForEnd = 1500 * time.Millisecond
 )
 
 type StreamEndHandler func(chatID int64)
+type CallDroppedHandler func(chatID int64)
 
 type FilterPreset struct {
 	Key       string
@@ -63,8 +64,10 @@ type Manager struct {
 
 	mu            sync.RWMutex
 	onStreamEnd   StreamEndHandler
+	onCallDropped CallDroppedHandler
 	chatLocks     map[int64]*sync.Mutex
 	switching     map[int64]bool
+	switchSeq     map[int64]uint64
 	streamStarted map[int64]time.Time
 	filters       map[int64]string
 }
@@ -76,6 +79,7 @@ func NewManager(cfg *config.Config, database *db.Database, q *queue.Manager) *Ma
 		queue:         q,
 		chatLocks:     make(map[int64]*sync.Mutex),
 		switching:     make(map[int64]bool),
+		switchSeq:     make(map[int64]uint64),
 		streamStarted: make(map[int64]time.Time),
 		filters:       make(map[int64]string),
 	}
@@ -96,6 +100,12 @@ func (m *Manager) SetStreamEndHandler(fn StreamEndHandler) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.onStreamEnd = fn
+}
+
+func (m *Manager) SetCallDroppedHandler(fn CallDroppedHandler) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onCallDropped = fn
 }
 
 func (m *Manager) GetFilter(chatID int64) string {
@@ -123,6 +133,25 @@ func (m *Manager) InvalidateGroupCall(chatID int64) {
 		acc.mu.Lock()
 		delete(acc.inputGroupCalls, chatID)
 		acc.mu.Unlock()
+	}
+}
+
+func (m *Manager) markCallDropped(acc *Assistant, chatID int64) {
+	acc.mu.Lock()
+	delete(acc.inputGroupCalls, chatID)
+	acc.mu.Unlock()
+	_ = acc.Binding.Stop(chatID)
+
+	m.mu.Lock()
+	delete(m.streamStarted, chatID)
+	delete(m.filters, chatID)
+	fn := m.onCallDropped
+	m.mu.Unlock()
+
+	m.db.RemoveCall(chatID)
+	m.db.SetLoop(chatID, 0)
+	if fn != nil {
+		go fn(chatID)
 	}
 }
 
@@ -207,10 +236,54 @@ func (m *Manager) registerBindings(acc *Assistant) {
 			}
 			acc.mu.Unlock()
 		case *tg.GroupCallDiscarded:
-			acc.mu.Lock()
-			delete(acc.inputGroupCalls, chatID)
-			acc.mu.Unlock()
-			_ = acc.Binding.Stop(chatID)
+			m.markCallDropped(acc, chatID)
+		}
+		return nil
+	})
+
+	acc.App.AddRawHandler(&tg.UpdateGroupCallParticipants{}, func(u tg.Update, _ *tg.Client) error {
+		upd, ok := u.(*tg.UpdateGroupCallParticipants)
+		if !ok || acc.Self == nil || upd.Call == nil {
+			return nil
+		}
+		updCallObj, ok := upd.Call.(*tg.InputGroupCallObj)
+		if !ok {
+			return nil
+		}
+		selfLeft := false
+		for _, p := range upd.Participants {
+			if p == nil || !p.Left {
+				continue
+			}
+			if p.Self {
+				selfLeft = true
+				break
+			}
+			if pu, ok := p.Peer.(*tg.PeerUser); ok && pu.UserID == acc.Self.ID {
+				selfLeft = true
+				break
+			}
+		}
+		if !selfLeft {
+			return nil
+		}
+		var targetChat int64
+		acc.mu.RLock()
+		for cid, c := range acc.inputGroupCalls {
+			if obj, ok := c.(*tg.InputGroupCallObj); ok && obj.ID == updCallObj.ID {
+				targetChat = cid
+				break
+			}
+		}
+		acc.mu.RUnlock()
+		if targetChat != 0 {
+			m.mu.RLock()
+			isSwitching := m.switching[targetChat]
+			m.mu.RUnlock()
+			if !isSwitching {
+				slog.Warn("Assistant removed/left group call", "chat_id", targetChat)
+				m.markCallDropped(acc, targetChat)
+			}
 		}
 		return nil
 	})
@@ -219,19 +292,29 @@ func (m *Manager) registerBindings(acc *Assistant) {
 		acc.mu.RLock()
 		ch := acc.waitConnect[chatID]
 		acc.mu.RUnlock()
-		if ch == nil {
+		if ch != nil {
+			switch info.State {
+			case ntgcalls.Connected:
+				select {
+				case ch <- nil:
+				default:
+				}
+			case ntgcalls.Failed, ntgcalls.Timeout, ntgcalls.Closed:
+				select {
+				case ch <- fmt.Errorf("connection state: %v", info.State):
+				default:
+				}
+			}
 			return
 		}
-		switch info.State {
-		case ntgcalls.Connected:
-			select {
-			case ch <- nil:
-			default:
-			}
-		case ntgcalls.Failed, ntgcalls.Timeout, ntgcalls.Closed:
-			select {
-			case ch <- fmt.Errorf("connection state: %v", info.State):
-			default:
+		// Post-connect drop: clear stale call state so future /play doesn't queue on a dead VC.
+		if info.State == ntgcalls.Failed || info.State == ntgcalls.Timeout || info.State == ntgcalls.Closed {
+			m.mu.RLock()
+			isSwitching := m.switching[chatID]
+			m.mu.RUnlock()
+			if !isSwitching && m.db.GetCall(chatID) {
+				slog.Warn("VC connection dropped", "chat_id", chatID, "state", info.State)
+				m.markCallDropped(acc, chatID)
 			}
 		}
 	})
@@ -265,7 +348,7 @@ func (m *Manager) registerBindings(acc *Assistant) {
 		handler := m.onStreamEnd
 		m.mu.RUnlock()
 
-		// Ignore spurious OnStreamEnd emitted while switching streams or before stream actually ran
+		// Ignore spurious OnStreamEnd emitted while switching streams or right at startup.
 		if isSwitching || startedAt.IsZero() || time.Since(startedAt) < minStreamAgeForEnd {
 			return
 		}
@@ -280,9 +363,12 @@ func buildMediaDesc(filePath string, video bool, seekSec int, filterKey string) 
 	if seekSec > 1 {
 		seekArg = fmt.Sprintf("-ss %d ", seekSec)
 	}
-	reconnect := ""
-	if strings.HasPrefix(filePath, "http://") || strings.HasPrefix(filePath, "https://") {
-		reconnect = "-reconnect 1 -reconnect_at_eof 1 -reconnect_streamed 1 -reconnect_delay_max 2 "
+	isURL := strings.HasPrefix(filePath, "http://") || strings.HasPrefix(filePath, "https://")
+	streamFlags := ""
+	if isURL {
+		streamFlags = "-reconnect 1 -reconnect_at_eof 1 -reconnect_streamed 1 -reconnect_delay_max 2 -fflags +nobuffer "
+	} else if abs, err := filepath.Abs(filePath); err == nil {
+		filePath = abs
 	}
 	afArg := ""
 	if preset, ok := FindFilter(filterKey); ok && preset.FFmpegArg != "" {
@@ -290,8 +376,8 @@ func buildMediaDesc(filePath string, video bool, seekSec int, filterKey string) 
 	}
 
 	audioCmd := fmt.Sprintf(
-		"ffmpeg -nostdin -fflags +nobuffer %s%s-i %q %s-f s16le -ac 2 -ar 48000 -v quiet pipe:1",
-		reconnect, seekArg, filePath, afArg,
+		"ffmpeg -nostdin %s%s-i %q -vn -sn -dn %s-f s16le -ac 2 -ar 48000 -v quiet pipe:1",
+		streamFlags, seekArg, filePath, afArg,
 	)
 	desc := ntgcalls.MediaDescription{
 		Microphone: &ntgcalls.AudioDescription{
@@ -304,8 +390,8 @@ func buildMediaDesc(filePath string, video bool, seekSec int, filterKey string) 
 
 	if video {
 		videoCmd := fmt.Sprintf(
-			"ffmpeg -nostdin -fflags +nobuffer %s%s-i %q -f rawvideo -r 30 -pix_fmt yuv420p -vf scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2 -v quiet pipe:1",
-			reconnect, seekArg, filePath,
+			"ffmpeg -nostdin %s%s-i %q -an -sn -dn -f rawvideo -r 30 -pix_fmt yuv420p -vf scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2 -v quiet pipe:1",
+			streamFlags, seekArg, filePath,
 		)
 		desc.Camera = &ntgcalls.VideoDescription{
 			MediaSource: ntgcalls.MediaSourceShell,
@@ -385,48 +471,64 @@ func (m *Manager) PlayStream(ctx context.Context, chatID int64, filePath string,
 
 	m.mu.Lock()
 	m.switching[chatID] = true
+	m.switchSeq[chatID]++
+	mySeq := m.switchSeq[chatID]
 	filterKey := m.filters[chatID]
 	m.mu.Unlock()
 
 	defer func() {
-		// Brief grace window so any async OnStreamEnd from the replaced stream is ignored.
-		go func(cid int64) {
-			time.Sleep(250 * time.Millisecond)
+		go func(cid int64, seq uint64) {
+			time.Sleep(400 * time.Millisecond)
 			m.mu.Lock()
-			m.switching[cid] = false
+			if m.switchSeq[cid] == seq {
+				m.switching[cid] = false
+			}
 			m.mu.Unlock()
-		}(chatID)
+		}(chatID, mySeq)
 	}()
 
 	desc := buildMediaDesc(filePath, video, seekSec, filterKey)
 	active, err := acc.Binding.Calls()
 	if err == nil {
 		if _, ok := active[chatID]; ok {
-			if err := acc.Binding.SetStreamSources(chatID, ntgcalls.CaptureStream, desc); err == nil {
-				m.mu.Lock()
-				m.streamStarted[chatID] = time.Now()
-				m.mu.Unlock()
-				m.db.AddCall(chatID)
+			acc.mu.RLock()
+			existingCall := acc.inputGroupCalls[chatID]
+			acc.mu.RUnlock()
 
-				acc.mu.RLock()
-				call := acc.inputGroupCalls[chatID]
-				acc.mu.RUnlock()
-				if call != nil && acc.Self != nil {
-					go func(c tg.InputGroupCall, vid bool) {
-						_, _ = acc.App.PhoneEditGroupCallParticipant(&tg.PhoneEditGroupCallParticipantParams{
-							Call: c,
-							Participant: &tg.InputPeerUser{
-								UserID:     acc.Self.ID,
-								AccessHash: acc.Self.AccessHash,
-							},
-							Muted:        false,
-							VideoStopped: !vid,
-						})
-					}(call, video)
+			if existingCall != nil {
+				if err := acc.Binding.SetStreamSources(chatID, ntgcalls.CaptureStream, desc); err == nil {
+					_, _ = acc.Binding.Resume(chatID)
+					m.mu.Lock()
+					m.streamStarted[chatID] = time.Now()
+					m.mu.Unlock()
+					m.db.AddCall(chatID)
+
+					if acc.Self != nil {
+						go func(c tg.InputGroupCall, vid bool) {
+							_, _ = acc.App.PhoneEditGroupCallParticipant(&tg.PhoneEditGroupCallParticipantParams{
+								Call: c,
+								Participant: &tg.InputPeerUser{
+									UserID:     acc.Self.ID,
+									AccessHash: acc.Self.AccessHash,
+								},
+								Muted:        false,
+								VideoStopped: !vid,
+							})
+						}(existingCall, video)
+					}
+					return nil
 				}
-				return nil
 			}
+
+			// Existing local call was stale or SetStreamSources failed: leave cleanly before rejoining.
 			_ = acc.Binding.Stop(chatID)
+			if existingCall != nil {
+				_, _ = acc.App.PhoneLeaveGroupCall(existingCall, 0)
+				time.Sleep(150 * time.Millisecond)
+			}
+			acc.mu.Lock()
+			delete(acc.inputGroupCalls, chatID)
+			acc.mu.Unlock()
 		}
 	}
 
@@ -471,8 +573,7 @@ func (m *Manager) PlayStream(ctx context.Context, chatID int64, filePath string,
 	}
 
 	updates, err := joinCall(inputCall)
-	if err != nil && (strings.Contains(err.Error(), "GROUPCALL_INVALID") || strings.Contains(err.Error(), "GROUPCALL_FORBIDDEN")) {
-		// Cached InputGroupCall may be stale from a previous VC; refresh and retry once.
+	if err != nil && (strings.Contains(err.Error(), "GROUPCALL_INVALID") || strings.Contains(err.Error(), "GROUPCALL_FORBIDDEN") || strings.Contains(err.Error(), "GROUPCALL_JOIN_MISSING")) {
 		if freshCall, refreshErr := m.getInputGroupCall(acc, chatID, true); refreshErr == nil {
 			updates, err = joinCall(freshCall)
 		}
@@ -548,6 +649,8 @@ func (m *Manager) Stop(ctx context.Context, chatID int64) {
 
 	m.mu.Lock()
 	m.switching[chatID] = true
+	m.switchSeq[chatID]++
+	seq := m.switchSeq[chatID]
 	delete(m.streamStarted, chatID)
 	delete(m.filters, chatID)
 	m.mu.Unlock()
@@ -578,12 +681,14 @@ func (m *Manager) Stop(ctx context.Context, chatID int64) {
 		_, _ = acc.App.PhoneLeaveGroupCall(call, 0)
 	}
 
-	go func(cid int64) {
-		time.Sleep(250 * time.Millisecond)
+	go func(cid int64, s uint64) {
+		time.Sleep(400 * time.Millisecond)
 		m.mu.Lock()
-		m.switching[cid] = false
+		if m.switchSeq[cid] == s {
+			m.switching[cid] = false
+		}
 		m.mu.Unlock()
-	}(chatID)
+	}(chatID, seq)
 }
 
 func (m *Manager) Ping() float64 {

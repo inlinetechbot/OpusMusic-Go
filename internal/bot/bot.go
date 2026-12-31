@@ -106,6 +106,9 @@ func NewApp(
 	cm.SetStreamEndHandler(func(chatID int64) {
 		app.onStreamEnded(chatID)
 	})
+	cm.SetCallDroppedHandler(func(chatID int64) {
+		app.onCallDropped(chatID)
+	})
 	return app
 }
 
@@ -215,13 +218,20 @@ func (a *App) playMediaLocked(ctx context.Context, chatID, msgID int64, item *qu
 
 	if err := a.Calls.PlayStream(ctx, chatID, fp, item.Video, seekSec); err != nil {
 		errMsg := err.Error()
+		slog.Warn("PlayStream failed", "chat_id", chatID, "track_id", item.ID, "error", errMsg)
 		switch {
 		case strings.Contains(errMsg, "NO_ACTIVE_CALL") || strings.Contains(errMsg, "GROUPCALL"):
 			a.stopChatLocked(ctx, chatID)
 			a.editText(chatID, msgID, l["error_no_call"], nil)
 		default:
-			a.stopChatLocked(ctx, chatID)
-			a.editText(chatID, msgID, l["error_tg_server"], nil)
+			// If more tracks are queued or preload is active, skip this bad track instead of leaving VC.
+			if a.Queue.PeekNext(chatID) != nil || a.isPreloadActive(chatID) {
+				a.editText(chatID, msgID, l["error_no_audio"], nil)
+				a.playNextLocked(ctx, chatID)
+			} else {
+				a.stopChatLocked(ctx, chatID)
+				a.editText(chatID, msgID, l["error_tg_server"], nil)
+			}
 		}
 		return err
 	}
@@ -312,21 +322,23 @@ func (a *App) playNextLocked(ctx context.Context, chatID int64) {
 	}
 
 	l := a.Lang.Get(a.DB.GetLang(ctx, chatID))
-	sent, err := a.Bot.SendMessage(chatID, l["play_next"], &gotgbot.SendMessageOpts{ParseMode: "HTML"})
-	if err != nil {
-		return
+	var statusMsgID int64
+	if sent, err := a.Bot.SendMessage(chatID, l["play_next"], &gotgbot.SendMessageOpts{ParseMode: "HTML"}); err == nil && sent != nil {
+		statusMsgID = sent.MessageId
 	}
 	if next.GetFilePath() == "" {
 		path, dlErr := a.YT.Download(ctx, next.ID, next.Video)
 		if dlErr != nil || path == "" {
-			a.editText(chatID, sent.MessageId, lang.Fmt(l["error_no_file"], a.Cfg.SupportChat), nil)
+			if statusMsgID != 0 {
+				a.editText(chatID, statusMsgID, lang.Fmt(l["error_no_file"], a.Cfg.SupportChat), nil)
+			}
 			a.playNextLocked(ctx, chatID)
 			return
 		}
 		next.SetFilePath(path)
 	}
-	next.MessageID = sent.MessageId
-	_ = a.playMediaLocked(ctx, chatID, sent.MessageId, next, 0)
+	next.MessageID = statusMsgID
+	_ = a.playMediaLocked(ctx, chatID, statusMsgID, next, 0)
 	if a.isPreloadActive(chatID) {
 		a.kickPrefetch(chatID)
 	}
@@ -357,6 +369,22 @@ func (a *App) onStreamEnded(chatID int64) {
 	if finished != nil && !looping {
 		if fp := finished.GetFilePath(); fp != "" {
 			calls.ScheduleCleanup(fp)
+		}
+	}
+}
+
+func (a *App) onCallDropped(chatID int64) {
+	lk := a.playMu(chatID)
+	lk.Lock()
+	defer lk.Unlock()
+	a.stopPreload(chatID)
+	a.Rich.ClearPlayer(chatID)
+	oldQueue := a.Queue.Clear(chatID)
+	for _, it := range oldQueue {
+		if it != nil {
+			if fp := it.GetFilePath(); fp != "" {
+				calls.ScheduleCleanup(fp)
+			}
 		}
 	}
 }

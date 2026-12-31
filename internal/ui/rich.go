@@ -19,6 +19,12 @@ import (
 	"opusmusic-go/internal/queue"
 )
 
+const (
+	CherryBotName = "CherryBot"
+	CherryBotUser = "@unxsaid"
+	CherryBotURL  = "https://t.me/unxsaid"
+)
+
 var (
 	colors       = []string{StylePrimary, StyleSuccess, StyleDanger}
 	bqBlockRe    = regexp.MustCompile(`(?is)<blockquote\b([^>]*)>(.*?)</blockquote>`)
@@ -82,6 +88,10 @@ func (a attachableRichMessage) Attach(name string, w *multipart.Writer) error {
 					return err
 				}
 			case gotgbot.InputRichBlockBlockQuotation:
+				if err := attachBlocks(b.Blocks); err != nil {
+					return err
+				}
+			case gotgbot.InputRichBlockDetails:
 				if err := attachBlocks(b.Blocks); err != nil {
 					return err
 				}
@@ -152,6 +162,18 @@ func NewRich(cfg *config.Config, bot *gotgbot.Bot, isAP func(int64) bool, getFil
 	}
 }
 
+func cherryFooterBlock() gotgbot.InputRichBlockFooter {
+	return gotgbot.InputRichBlockFooter{
+		Text: gotgbot.RichTextArray{
+			gotgbot.RichTextString("Powered by "),
+			gotgbot.RichTextUrl{
+				Text: gotgbot.RichTextString(CherryBotName + " (" + CherryBotUser + ")"),
+				Url:  CherryBotURL,
+			},
+		},
+	}
+}
+
 func fmtClock(sec int) string {
 	if sec < 0 {
 		sec = 0
@@ -201,14 +223,14 @@ func (r *RichManager) inputFileFromRef(ref string) (gotgbot.InputFileOrString, *
 	if ref == "" {
 		return nil, nil
 	}
-	if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") {
-		return gotgbot.InputFileByURL(ref), nil
-	}
 	r.mu.RLock()
 	fid := r.fileIDCache[ref]
 	r.mu.RUnlock()
 	if fid != "" {
 		return gotgbot.InputFileByID(fid), nil
+	}
+	if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") {
+		return gotgbot.InputFileByURL(ref), nil
 	}
 	f, err := os.Open(ref)
 	if err != nil {
@@ -221,14 +243,14 @@ func (r *RichManager) cachePhotoFileID(ref string, msg *gotgbot.Message) {
 	if ref == "" || msg == nil || msg.RichMessage == nil {
 		return
 	}
-	if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") {
-		return
-	}
 	for _, blk := range msg.RichMessage.Blocks {
 		if pb, ok := blk.(gotgbot.RichBlockPhoto); ok && len(pb.Photo) > 0 {
 			fid := pb.Photo[len(pb.Photo)-1].FileId
 			if fid != "" {
 				r.mu.Lock()
+				if len(r.fileIDCache) > 500 {
+					clear(r.fileIDCache)
+				}
 				r.fileIDCache[ref] = fid
 				r.mu.Unlock()
 			}
@@ -385,7 +407,10 @@ func quoteBlocks(inner string, expandable bool, allowQuote bool) []gotgbot.Input
 			rtParts = append(rtParts, parseInlineRich(ln))
 		}
 		return []gotgbot.InputRichBlock{
-			gotgbot.InputRichBlockExpandableBlockQuotation{Text: rtParts},
+			gotgbot.InputRichBlockExpandableBlockQuotation{
+				Text:   rtParts,
+				Credit: gotgbot.RichTextString(CherryBotName),
+			},
 		}
 	}
 	var paraBlocks []gotgbot.InputRichBlock
@@ -393,7 +418,9 @@ func quoteBlocks(inner string, expandable bool, allowQuote bool) []gotgbot.Input
 		paraBlocks = append(paraBlocks, gotgbot.InputRichBlockParagraph{Text: parseInlineRich(ln)})
 	}
 	return []gotgbot.InputRichBlock{
-		gotgbot.InputRichBlockBlockQuotation{Blocks: paraBlocks},
+		gotgbot.InputRichBlockBlockQuotation{
+			Blocks: paraBlocks,
+		},
 	}
 }
 
@@ -421,15 +448,18 @@ func playerTextBlocks(s string, allowQuote bool) []gotgbot.InputRichBlock {
 	}
 	title := strings.TrimSpace(html.UnescapeString(anyHTMLTagRe.ReplaceAllString(matches[0][2], "")))
 	var blocks []gotgbot.InputRichBlock
-	blocks = append(blocks, gotgbot.InputRichBlockSectionHeading{
-		Text: gotgbot.RichTextString(title),
-		Size: 2,
-	})
+	if title != "" {
+		blocks = append(blocks, gotgbot.InputRichBlockSectionHeading{
+			Text: gotgbot.RichTextString(title),
+			Size: 2,
+		})
+	}
 	var rest []string
 	for _, m := range matches[1:] {
 		rest = append(rest, m[2])
 	}
-	blocks = append(blocks, quoteBlocks(strings.Join(rest, "\n"), true, true)...)
+	// Standard BlockQuotation keeps track title, duration, and requester immediately visible.
+	blocks = append(blocks, quoteBlocks(strings.Join(rest, "\n"), false, true)...)
 	blocks = append(blocks, plainBlocks(bqBlockRe.ReplaceAllString(s, ""))...)
 	return blocks
 }
@@ -450,11 +480,11 @@ func mergeQuotesBlocks(s string, allowQuote bool) []gotgbot.InputRichBlock {
 	return out
 }
 
-func (r *RichManager) playerBlocks(chatID int64, st *playerState, status string, remove bool) ([]gotgbot.InputRichBlock, []*os.File) {
+func (r *RichManager) playerBlocks(chatID int64, st *playerState, status string, remove bool, includePhoto bool) ([]gotgbot.InputRichBlock, []*os.File) {
 	var blocks []gotgbot.InputRichBlock
 	var files []*os.File
 
-	if st.photo != "" {
+	if includePhoto && st.photo != "" {
 		if f, fh := r.inputFileFromRef(st.photo); f != nil {
 			blocks = append(blocks, gotgbot.InputRichBlockPhoto{
 				Photo: gotgbot.InputMediaPhoto{Media: f},
@@ -475,24 +505,20 @@ func (r *RichManager) playerBlocks(chatID int64, st *playerState, status string,
 	}
 	if filterKey != "normal" {
 		if preset, ok := calls.FindFilter(filterKey); ok {
-			blocks = append(blocks, gotgbot.InputRichBlockParagraph{
-				Text: gotgbot.RichTextArray{
-					gotgbot.RichTextString("🎛 Filter: "),
-					gotgbot.RichTextBold{Text: gotgbot.RichTextString(preset.ShortName)},
-				},
+			blocks = append(blocks, gotgbot.InputRichBlockPullQuotation{
+				Text:   gotgbot.RichTextString("🎛 Active Audio Filter: " + preset.Label),
+				Credit: gotgbot.RichTextString(CherryBotName),
 			})
 		}
 	}
 
-	blocks = append(blocks, gotgbot.InputRichBlockParagraph{
-		Text: gotgbot.RichTextArray{
-			gotgbot.RichTextString("𝘖𝘸𝘯𝘦𝘳 "),
-			gotgbot.RichTextUrl{Text: gotgbot.RichTextString("🦋 ᥴ˫꧊𖾔៵𝆭៵𝆭ꭚ🍒"), Url: "https://t.me/ll_cherruu"},
-		},
-	})
 	if st.note != "" {
-		blocks = append(blocks, paragraphBlocks(st.note, r.cfg.RichQuote)...)
+		blocks = append(blocks, gotgbot.InputRichBlockPullQuotation{
+			Text: parseInlineRich(st.note),
+		})
 	}
+
+	blocks = append(blocks, gotgbot.InputRichBlockDivider{})
 
 	top := status
 	if top == "" && st.duration > 0 {
@@ -505,49 +531,49 @@ func (r *RichManager) playerBlocks(chatID int64, st *playerState, status string,
 			},
 		})
 	}
-	if remove {
-		return blocks, files
-	}
-
-	apText := "ᴀᴜᴛᴏᴘʟᴀʏ ❌"
-	apStyle := StyleDanger
-	if r.isAutoplay != nil && r.isAutoplay(chatID) {
-		apText = "ᴀᴜᴛᴏᴘʟᴀʏ ✅"
-		apStyle = StyleSuccess
-	}
-
-	filterStyle := StylePrimary
-	filterLabel := "🎛 ꜰɪʟᴛᴇʀꜱ"
-	if filterKey != "normal" {
-		filterStyle = StyleSuccess
-		if preset, ok := calls.FindFilter(filterKey); ok {
-			filterLabel = "🎛 " + preset.ShortName
+	if !remove {
+		apText := "ᴀᴜᴛᴏᴘʟᴀʏ ❌"
+		apStyle := StyleDanger
+		if r.isAutoplay != nil && r.isAutoplay(chatID) {
+			apText = "ᴀᴜᴛᴏᴘʟᴀʏ ✅"
+			apStyle = StyleSuccess
 		}
+
+		filterStyle := StylePrimary
+		filterLabel := "🎛 ꜰɪʟᴛᴇʀꜱ"
+		if filterKey != "normal" {
+			filterStyle = StyleSuccess
+			if preset, ok := calls.FindFilter(filterKey); ok {
+				filterLabel = "🎛 " + preset.ShortName
+			}
+		}
+
+		blocks = append(blocks,
+			gotgbot.InputRichBlockButtons{
+				Buttons: []gotgbot.RichMessageButton{
+					richBtn("▷", StyleSuccess, fmt.Sprintf("controls resume %d", chatID), ""),
+					richBtn("II", StylePrimary, fmt.Sprintf("controls pause %d", chatID), ""),
+					richBtn("⥁", StylePrimary, fmt.Sprintf("controls replay %d", chatID), ""),
+					richBtn("‣‣I", StylePrimary, fmt.Sprintf("controls skip %d", chatID), ""),
+					richBtn("▢", StyleDanger, fmt.Sprintf("controls stop %d", chatID), ""),
+				},
+			},
+			gotgbot.InputRichBlockButtons{
+				Buttons: []gotgbot.RichMessageButton{
+					richBtn(apText, apStyle, fmt.Sprintf("controls autoplay %d", chatID), ""),
+					richBtn(filterLabel, filterStyle, fmt.Sprintf("filters open %d", chatID), ""),
+					richBtn("ᴘʀᴇʟᴏᴀᴅᴇᴅ 🎧", StylePrimary, fmt.Sprintf("preload open %d", chatID), ""),
+				},
+			},
+			gotgbot.InputRichBlockButtons{
+				Buttons: []gotgbot.RichMessageButton{
+					richBtn("ᴅᴇʟᴇᴛᴇ 🗑", StyleDanger, fmt.Sprintf("controls delete %d", chatID), ""),
+				},
+			},
+		)
 	}
 
-	blocks = append(blocks,
-		gotgbot.InputRichBlockButtons{
-			Buttons: []gotgbot.RichMessageButton{
-				richBtn("▷", StyleSuccess, fmt.Sprintf("controls resume %d", chatID), ""),
-				richBtn("II", StylePrimary, fmt.Sprintf("controls pause %d", chatID), ""),
-				richBtn("⥁", StylePrimary, fmt.Sprintf("controls replay %d", chatID), ""),
-				richBtn("‣‣I", StylePrimary, fmt.Sprintf("controls skip %d", chatID), ""),
-				richBtn("▢", StyleDanger, fmt.Sprintf("controls stop %d", chatID), ""),
-			},
-		},
-		gotgbot.InputRichBlockButtons{
-			Buttons: []gotgbot.RichMessageButton{
-				richBtn(apText, apStyle, fmt.Sprintf("controls autoplay %d", chatID), ""),
-				richBtn(filterLabel, filterStyle, fmt.Sprintf("filters open %d", chatID), ""),
-				richBtn("ᴘʀᴇʟᴏᴀᴅᴇᴅ 🎧", StylePrimary, fmt.Sprintf("preload open %d", chatID), ""),
-			},
-		},
-		gotgbot.InputRichBlockButtons{
-			Buttons: []gotgbot.RichMessageButton{
-				richBtn("ᴅᴇʟᴇᴛᴇ 🗑", StyleDanger, fmt.Sprintf("controls delete %d", chatID), ""),
-			},
-		},
-	)
+	blocks = append(blocks, cherryFooterBlock())
 	return blocks, files
 }
 
@@ -565,7 +591,7 @@ func (r *RichManager) SendPlayer(chatID, placeholderMsgID int64, photo, captionH
 		duration: duration,
 		last:     time.Now(),
 	}
-	blocks, files := r.playerBlocks(chatID, st, "", false)
+	blocks, files := r.playerBlocks(chatID, st, "", false, true)
 	richMsg := gotgbot.InputRichMessage{Blocks: blocks}
 
 	if placeholderMsgID != 0 {
@@ -584,13 +610,18 @@ func (r *RichManager) SendPlayer(chatID, placeholderMsgID int64, photo, captionH
 		delete(r.menus, menuKey{chatID: chatID, msgID: placeholderMsgID})
 		r.mu.Unlock()
 
-		// Re-open local files if consumed by EditMessageText attempt
-		blocks, files = r.playerBlocks(chatID, st, "", false)
+		blocks, files = r.playerBlocks(chatID, st, "", false, true)
 		richMsg = gotgbot.InputRichMessage{Blocks: blocks}
 	}
 
 	sent, err := r.sendRich(chatID, richMsg)
 	closeFiles(files)
+	if err != nil && photo != "" {
+		slog.Warn("SendRichMessage player with photo failed, retrying without photo", "chat_id", chatID, "error", err)
+		st.photo = ""
+		blocks, _ = r.playerBlocks(chatID, st, "", false, false)
+		sent, err = r.sendRich(chatID, gotgbot.InputRichMessage{Blocks: blocks})
+	}
 	if err != nil {
 		slog.Warn("SendRichMessage player failed, falling back", "chat_id", chatID, "error", err)
 		return 0, false
@@ -634,7 +665,7 @@ func (r *RichManager) UpdatePlayer(chatID, msgID int64, note *string, status str
 	stCopy := *st
 	r.mu.Unlock()
 
-	blocks, files := r.playerBlocks(chatID, &stCopy, status, remove)
+	blocks, files := r.playerBlocks(chatID, &stCopy, status, remove, true)
 	defer closeFiles(files)
 
 	richMsg := gotgbot.InputRichMessage{Blocks: blocks}
@@ -666,7 +697,7 @@ func (r *RichManager) ClearPlayer(chatID int64) {
 	r.mu.Unlock()
 }
 
-// ── Rich Menus ───────────────────────────────────────────────────────────────
+// ── Rich Menus & Tables (Free Bot API 10.1+ Blocks) ──────────────────────────
 
 func (r *RichManager) markupToBlocks(markup *gotgbot.InlineKeyboardMarkup) []gotgbot.InputRichBlock {
 	if markup == nil {
@@ -735,7 +766,9 @@ func (r *RichManager) menuBlocks(st *menuState, markup *gotgbot.InlineKeyboardMa
 	} else {
 		blocks = append(blocks, paragraphBlocks(st.caption, r.cfg.RichQuote)...)
 	}
+	blocks = append(blocks, gotgbot.InputRichBlockDivider{})
 	blocks = append(blocks, r.markupToBlocks(markup)...)
+	blocks = append(blocks, cherryFooterBlock())
 	return blocks, files
 }
 
@@ -890,6 +923,78 @@ func (r *RichManager) RestorePlayer(chatID int64) bool {
 	return r.UpdatePlayer(chatID, msgID, nil, "", nil, 0, false, 0, true)
 }
 
+type TableRow struct {
+	Key   string
+	Value string
+}
+
+// SendTableCard sends a structured Rich Table message using free Bot API 10.1+ blocks
+// (Photo + Heading + Table + PullQuote + Divider + Buttons + Footer).
+func (r *RichManager) SendTableCard(chatID, placeholderMsgID int64, photo, heading, col1, col2 string, rows []TableRow, quote string, markup *gotgbot.InlineKeyboardMarkup) bool {
+	var blocks []gotgbot.InputRichBlock
+	var files []*os.File
+	defer closeFiles(files)
+
+	if photo != "" {
+		if f, fh := r.inputFileFromRef(photo); f != nil {
+			blocks = append(blocks, gotgbot.InputRichBlockPhoto{
+				Photo: gotgbot.InputMediaPhoto{Media: f},
+			})
+			if fh != nil {
+				files = append(files, fh)
+			}
+		}
+	}
+	if heading != "" {
+		blocks = append(blocks, gotgbot.InputRichBlockSectionHeading{
+			Text: gotgbot.RichTextString(heading),
+			Size: 2,
+		})
+	}
+	if len(rows) > 0 {
+		cells := [][]gotgbot.RichBlockTableCell{{
+			{Text: gotgbot.RichTextBold{Text: gotgbot.RichTextString(col1)}, IsHeader: true, Align: "left", Valign: "middle"},
+			{Text: gotgbot.RichTextBold{Text: gotgbot.RichTextString(col2)}, IsHeader: true, Align: "right", Valign: "middle"},
+		}}
+		for _, row := range rows {
+			cells = append(cells, []gotgbot.RichBlockTableCell{
+				{Text: gotgbot.RichTextString(row.Key), Align: "left", Valign: "middle"},
+				{Text: gotgbot.RichTextCode{Text: gotgbot.RichTextString(row.Value)}, Align: "right", Valign: "middle"},
+			})
+		}
+		blocks = append(blocks, gotgbot.InputRichBlockTable{
+			Cells:      cells,
+			IsBordered: true,
+			IsStriped:  true,
+			IsCompact:  true,
+		})
+	}
+	if quote != "" {
+		blocks = append(blocks, gotgbot.InputRichBlockPullQuotation{
+			Text:   gotgbot.RichTextString(quote),
+			Credit: gotgbot.RichTextString(CherryBotName),
+		})
+	}
+	blocks = append(blocks, gotgbot.InputRichBlockDivider{})
+	blocks = append(blocks, r.markupToBlocks(markup)...)
+	blocks = append(blocks, cherryFooterBlock())
+
+	richMsg := gotgbot.InputRichMessage{Blocks: blocks}
+	if placeholderMsgID != 0 {
+		if edited, err := r.editRich(chatID, placeholderMsgID, richMsg); err == nil {
+			r.cachePhotoFileID(photo, edited)
+			return true
+		}
+		_, _ = r.bot.DeleteMessage(chatID, placeholderMsgID, nil)
+	}
+	sent, err := r.sendRich(chatID, richMsg)
+	if err != nil {
+		return false
+	}
+	r.cachePhotoFileID(photo, sent)
+	return true
+}
+
 func (r *RichManager) SendQueued(chatID, placeholderMsgID int64, pos int, item *queue.Item, userHTML string, l map[string]string, items []*queue.Item) bool {
 	if !r.cfg.RichQueue {
 		return false
@@ -901,17 +1006,21 @@ func (r *RichManager) SendQueued(chatID, placeholderMsgID int64, pos int, item *
 
 	blocks := []gotgbot.InputRichBlock{
 		gotgbot.InputRichBlockSectionHeading{Text: gotgbot.RichTextString("Added to Queue"), Size: 2},
-		gotgbot.InputRichBlockParagraph{Text: gotgbot.RichTextArray{gotgbot.RichTextString("• Track: "), titleNode}},
-		gotgbot.InputRichBlockParagraph{Text: gotgbot.RichTextArray{
-			gotgbot.RichTextString("• Position: "),
-			gotgbot.RichTextBold{Text: gotgbot.RichTextString(fmt.Sprintf("%d", pos))},
-			gotgbot.RichTextString("  |  Duration: "),
-			gotgbot.RichTextBold{Text: gotgbot.RichTextString(item.Duration)},
-		}},
-		gotgbot.InputRichBlockParagraph{Text: gotgbot.RichTextArray{
-			gotgbot.RichTextString("• Requested by: "),
-			parseInlineRich(userHTML),
-		}},
+		gotgbot.InputRichBlockBlockQuotation{
+			Blocks: []gotgbot.InputRichBlock{
+				gotgbot.InputRichBlockParagraph{Text: gotgbot.RichTextArray{gotgbot.RichTextString("• Track: "), titleNode}},
+				gotgbot.InputRichBlockParagraph{Text: gotgbot.RichTextArray{
+					gotgbot.RichTextString("• Position: "),
+					gotgbot.RichTextBold{Text: gotgbot.RichTextString(fmt.Sprintf("%d", pos))},
+					gotgbot.RichTextString("  |  Duration: "),
+					gotgbot.RichTextBold{Text: gotgbot.RichTextString(item.Duration)},
+				}},
+				gotgbot.InputRichBlockParagraph{Text: gotgbot.RichTextArray{
+					gotgbot.RichTextString("• Requested by: "),
+					parseInlineRich(userHTML),
+				}},
+			},
+		},
 	}
 
 	if len(items) > 1 {
@@ -943,6 +1052,7 @@ func (r *RichManager) SendQueued(chatID, placeholderMsgID int64, pos int, item *
 		blocks = append(blocks, quoteBlocks(strings.Join(lines, "\n"), true, r.cfg.RichQuote)...)
 	}
 
+	blocks = append(blocks, gotgbot.InputRichBlockDivider{})
 	playNow := strOr(l, "play_now", "Play Now")
 	closeTxt := strOr(l, "close", "Close")
 	blocks = append(blocks, gotgbot.InputRichBlockButtons{
@@ -951,6 +1061,7 @@ func (r *RichManager) SendQueued(chatID, placeholderMsgID int64, pos int, item *
 			richBtn(closeTxt, StyleDanger, fmt.Sprintf("controls close %d", chatID), ""),
 		},
 	})
+	blocks = append(blocks, cherryFooterBlock())
 
 	richMsg := gotgbot.InputRichMessage{Blocks: blocks}
 	if placeholderMsgID != 0 {

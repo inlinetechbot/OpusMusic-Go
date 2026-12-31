@@ -274,25 +274,35 @@ func (a *App) kickPrefetch(chatID int64) {
 			a.plMu.Unlock()
 		}()
 
-		tr := a.nextPreloadTrack(pfCtx, chatID)
-		if tr == nil || pfCtx.Err() != nil {
-			return
-		}
-		p, err := a.YT.Download(pfCtx, tr.ID, false)
-		if err != nil || p == "" {
-			return
-		}
-		tr.SetFilePath(p)
+		for attempt := 0; attempt < 4; attempt++ {
+			if pfCtx.Err() != nil {
+				return
+			}
+			tr := a.nextPreloadTrack(pfCtx, chatID)
+			if tr == nil || pfCtx.Err() != nil {
+				return
+			}
+			p := a.YT.FindDownloaded(tr.ID, false)
+			if p == "" {
+				var err error
+				p, err = a.YT.Download(pfCtx, tr.ID, false)
+				if err != nil || p == "" {
+					continue
+				}
+			}
+			tr.SetFilePath(p)
 
-		a.plMu.Lock()
-		cur := a.preloadState[chatID]
-		if cur != nil && pfCtx.Err() == nil {
-			cur.Next = tr
+			a.plMu.Lock()
+			cur := a.preloadState[chatID]
+			if cur != nil && pfCtx.Err() == nil {
+				cur.Next = tr
+				a.plMu.Unlock()
+				return
+			}
 			a.plMu.Unlock()
+			calls.ScheduleCleanup(p)
 			return
 		}
-		a.plMu.Unlock()
-		calls.ScheduleCleanup(p)
 	}()
 }
 
@@ -433,9 +443,27 @@ func (a *App) cbPreload(b *gotgbot.Bot, ctx *ext.Context) error {
 		}
 		a.plMu.Unlock()
 
-		// Search & download BEFORE replacing queue[0], so an ending track cannot pop it mid-download.
-		tr := a.nextPreloadTrack(bg, chatID)
-		if tr == nil {
+		// Search & download BEFORE replacing queue[0], retrying up to 4 songs if one fails download.
+		var tr *queue.Item
+		var p string
+		for attempt := 0; attempt < 4; attempt++ {
+			cand := a.nextPreloadTrack(bg, chatID)
+			if cand == nil {
+				break
+			}
+			dlPath := a.YT.FindDownloaded(cand.ID, false)
+			if dlPath == "" {
+				var dlErr error
+				dlPath, dlErr = a.YT.Download(bg, cand.ID, false)
+				if dlErr != nil || dlPath == "" {
+					continue
+				}
+			}
+			tr = cand
+			p = dlPath
+			break
+		}
+		if tr == nil || p == "" {
 			a.stopPreload(chatID)
 			if !a.Rich.RestorePlayer(chatID) {
 				a.editText(chatID, msgID, "Gaana load nahi hua, doosri list try karo.", nil)
@@ -444,31 +472,10 @@ func (a *App) cbPreload(b *gotgbot.Bot, ctx *ext.Context) error {
 			}
 			return nil
 		}
-
-		p := a.YT.FindDownloaded(tr.ID, false)
-		if p == "" {
-			var err error
-			p, err = a.YT.Download(bg, tr.ID, false)
-			if err != nil || p == "" {
-				a.stopPreload(chatID)
-				if !a.Rich.RestorePlayer(chatID) {
-					a.editText(chatID, msgID, "Gaana load nahi hua, doosri list try karo.", nil)
-				} else {
-					_, _ = b.SendMessage(chatID, "Gaana load nahi hua, doosri list try karo.", nil)
-				}
-				return nil
-			}
-		}
 		tr.SetFilePath(p)
 
 		lk := a.playMu(chatID)
 		lk.Lock()
-		if !a.DB.GetCall(chatID) {
-			lk.Unlock()
-			a.stopPreload(chatID)
-			calls.ScheduleCleanup(p)
-			return nil
-		}
 		if cur := a.Queue.GetCurrent(chatID); cur != nil {
 			if cp := cur.GetFilePath(); cp != "" && cp != p {
 				calls.ScheduleCleanup(cp)

@@ -33,7 +33,7 @@ const (
 )
 
 var (
-	audioExts = []string{"mp3", "m4a", "webm", "opus", "ogg", "aac"}
+	audioExts = []string{"mp3", "m4a", "webm", "opus", "ogg", "aac", "mp4"}
 	videoExts = []string{"mp4", "mkv", "webm"}
 )
 
@@ -248,6 +248,32 @@ func LooksLikeMedia(path string) bool {
 	return trimmed[0] != '{' && trimmed[0] != '<' && trimmed[0] != '['
 }
 
+// ValidateMediaFile verifies both basic media sanity and (if ffprobe is available)
+// that the file actually contains a decodable audio stream so ffmpeg won't crash in VC.
+func ValidateMediaFile(path string) bool {
+	if !LooksLikeMedia(path) {
+		return false
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(
+		ctx,
+		"ffprobe",
+		"-v", "error",
+		"-select_streams", "a:0",
+		"-show_entries", "stream=codec_type",
+		"-of", "csv=p=0",
+		path,
+	).Output()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(out)), "audio")
+}
+
 func (c *Client) FindDownloaded(videoID string, video bool) string {
 	exts := audioExts
 	if video {
@@ -289,7 +315,10 @@ func (c *Client) Download(ctx context.Context, videoID string, video bool) (stri
 	defer mu.Unlock()
 
 	if p := c.FindDownloaded(videoID, video); p != "" {
-		return p, nil
+		if ValidateMediaFile(p) {
+			return p, nil
+		}
+		_ = os.Remove(p)
 	}
 
 	if c.cfg.CacheID != 0 {
@@ -493,7 +522,7 @@ func (c *Client) trySingleAPI(ctx context.Context, api apiEndpoint, videoID stri
 		return ""
 	}
 
-	if LooksLikeMedia(tmp) {
+	if ValidateMediaFile(tmp) {
 		c.markSuccess(api)
 		return tmp
 	}
@@ -545,14 +574,18 @@ func (c *Client) ytdlpRun(ctx context.Context, videoID string, video bool, cooki
 	if cookie != "" {
 		args = append(args, "--cookies", cookie)
 	}
-	args = append(args, c.baseURL+videoID)
+	args = append(args, "--no-cache-dir", c.baseURL+videoID)
 
 	cmd := exec.CommandContext(runCtx, "yt-dlp", args...)
-	if err := cmd.Run(); err != nil {
-		slog.Warn("yt-dlp failed", "id", videoID, "cookie", cookie != "", "error", err)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if len(msg) > 200 {
+			msg = msg[:200]
+		}
+		slog.Warn("yt-dlp failed", "id", videoID, "cookie", cookie != "", "error", err, "output", msg)
 	}
 
-	if p := c.FindDownloaded(videoID, video); p != "" {
+	if p := c.FindDownloaded(videoID, video); p != "" && ValidateMediaFile(p) {
 		return p
 	}
 	matches, _ := filepath.Glob(filepath.Join(DownloadDir, videoID+".*"))
@@ -560,7 +593,7 @@ func (c *Client) ytdlpRun(ctx context.Context, videoID string, video bool, cooki
 		if strings.HasSuffix(m, ".part") || strings.HasSuffix(m, ".ytdl") {
 			continue
 		}
-		if LooksLikeMedia(m) {
+		if ValidateMediaFile(m) {
 			return m
 		}
 	}
@@ -600,7 +633,7 @@ func (c *Client) cacheGet(ctx context.Context, videoID string, video bool) strin
 	fetchCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 
-	if err := c.storage.FetchCachedMedia(fetchCtx, c.cfg.CacheID, entry.MessageID, entry.FileID, dest); err == nil && LooksLikeMedia(dest) {
+	if err := c.storage.FetchCachedMedia(fetchCtx, c.cfg.CacheID, entry.MessageID, entry.FileID, dest); err == nil && ValidateMediaFile(dest) {
 		slog.Info("Cache hit", "id", videoID, "video", video)
 		return dest
 	}

@@ -229,6 +229,17 @@ func (a *App) handlePing(b *gotgbot.Bot, ctx *ext.Context) error {
 		fmt.Sprintf("%.2f", a.Calls.Ping()),
 	)
 	mk := ui.PingMarkup(l["support"], a.Cfg.SupportChat)
+	rows := []ui.TableRow{
+		{Key: "API Latency", Value: fmt.Sprintf("%.2f ms", latencyMs)},
+		{Key: "Uptime", Value: formatUptime(time.Since(a.BootTime))},
+		{Key: "CPU", Value: fmt.Sprintf("%.1f%%", cpuVal)},
+		{Key: "RAM", Value: fmt.Sprintf("%.1f%%", memPct)},
+		{Key: "Disk", Value: fmt.Sprintf("%.1f%%", diskPct)},
+		{Key: "NTgCalls Ping", Value: fmt.Sprintf("%.2f ms", a.Calls.Ping())},
+	}
+	if a.Rich.SendTableCard(msg.Chat.Id, sent.MessageId, a.Cfg.PingImg, "🏓 Pong — System Status", "Metric", "Value", rows, "High-speed VC streaming active", &mk) {
+		return nil
+	}
 	a.replaceWithPhoto(msg.Chat.Id, sent.MessageId, a.Cfg.PingImg, caption, mk)
 	return nil
 }
@@ -253,6 +264,13 @@ func (a *App) handleStats(b *gotgbot.Bot, ctx *ext.Context) error {
 	}
 
 	blChats, blUsers := a.DB.BlacklistedCounts()
+	statsRows := []ui.TableRow{
+		{Key: "Assistants", Value: fmt.Sprintf("%d", a.Calls.AssistantsCount())},
+		{Key: "Auto Leave", Value: fmt.Sprintf("%v", a.Cfg.AutoLeave)},
+		{Key: "Blocked Chats / Users", Value: fmt.Sprintf("%d / %d", blChats, blUsers)},
+		{Key: "Sudo Users", Value: fmt.Sprintf("%d", len(a.DB.Sudoers()))},
+		{Key: "Served Chats / Users", Value: fmt.Sprintf("%d / %d", len(a.DB.Chats()), len(a.DB.Users()))},
+	}
 	txt := lang.Fmt(
 		l["stats_user"],
 		html.EscapeString(b.FirstName),
@@ -286,6 +304,13 @@ func (a *App) handleStats(b *gotgbot.Bot, ctx *ext.Context) error {
 			diskUsedGB = float64(du.Used) / (1024 * 1024 * 1024)
 			diskTotalGB = float64(du.Total) / (1024 * 1024 * 1024)
 		}
+		statsRows = append(statsRows,
+			ui.TableRow{Key: "Platform", Value: fmt.Sprintf("%s (%d cores)", runtime.GOOS, runtime.NumCPU())},
+			ui.TableRow{Key: "RAM Usage", Value: fmt.Sprintf("%.2f MB / %d GB", rssMB, totalRAMGB)},
+			ui.TableRow{Key: "CPU Usage", Value: fmt.Sprintf("%.1f%%", pCPU)},
+			ui.TableRow{Key: "Storage", Value: fmt.Sprintf("%.2f / %.2f GB", diskUsedGB, diskTotalGB)},
+			ui.TableRow{Key: "Engine", Value: fmt.Sprintf("Go %s · ntgcalls v3.0.7", strings.TrimPrefix(runtime.Version(), "go"))},
+		)
 		txt += lang.Fmt(
 			l["stats_sudo"],
 			10,
@@ -300,6 +325,11 @@ func (a *App) handleStats(b *gotgbot.Bot, ctx *ext.Context) error {
 			"gotgbot/v2",
 			"ntgcalls/v3.0.7",
 		)
+	}
+
+	mk := ui.PingMarkup(l["support"], a.Cfg.SupportChat)
+	if a.Rich.SendTableCard(msg.Chat.Id, sent.MessageId, a.Cfg.PingImg, fmt.Sprintf("📊 %s Stats", b.FirstName), "Stat", "Value", statsRows, "Powered by CherryBot", &mk) {
+		return nil
 	}
 
 	_, _, _ = b.EditMessageCaption(&gotgbot.EditMessageCaptionOpts{

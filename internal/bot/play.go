@@ -194,17 +194,18 @@ func (a *App) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 	item.User = mention
 	if force {
 		a.Queue.ForceAdd(msg.Chat.Id, item, 0)
-	} else {
+	} else if a.DB.GetCall(msg.Chat.Id) && a.Queue.Len(msg.Chat.Id) > 0 {
 		pos := a.Queue.Add(msg.Chat.Id, item)
-		if pos != 0 || a.DB.GetCall(msg.Chat.Id) {
-			if !a.Rich.SendQueued(msg.Chat.Id, sent.MessageId, pos, item, mention, l, a.Queue.List(msg.Chat.Id)) {
-				kb := ui.PlayQueued(msg.Chat.Id, item.ID, l["play_now"])
-				qText := lang.Fmt(l["play_queued"], pos, item.URL, html.EscapeString(item.Title), item.Duration, mention)
-				a.editText(msg.Chat.Id, sent.MessageId, qText, &kb)
-			}
-			a.appendPlaylistTracks(msg.Chat.Id, playlistTracks, l)
-			return nil
+		if !a.Rich.SendQueued(msg.Chat.Id, sent.MessageId, pos, item, mention, l, a.Queue.List(msg.Chat.Id)) {
+			kb := ui.PlayQueued(msg.Chat.Id, item.ID, l["play_now"])
+			qText := lang.Fmt(l["play_queued"], pos, item.URL, html.EscapeString(item.Title), item.Duration, mention)
+			a.editText(msg.Chat.Id, sent.MessageId, qText, &kb)
 		}
+		a.appendPlaylistTracks(msg.Chat.Id, playlistTracks, l)
+		return nil
+	} else {
+		// Queue was empty or no active call: clear any orphaned leftover and play immediately.
+		a.Queue.ForceAdd(msg.Chat.Id, item, 0)
 	}
 
 	if item.GetFilePath() == "" {

@@ -170,7 +170,7 @@ func welcomeButtons(chatID int64, isOn bool, supportChat string) gotgbot.InlineK
 	return gotgbot.InlineKeyboardMarkup{
 		InlineKeyboard: [][]gotgbot.InlineKeyboardButton{
 			{{Text: lbl, CallbackData: fmt.Sprintf("welcome_toggle %d", chatID), Style: st}},
-			{{Text: "⛩️ OpusMusic", Url: supportChat, Style: ui.StylePrimary}},
+			{{Text: "🍒 𝐏𝗈𝗐𝖾𝗋𝖾𝖽 𝐛𝗒 𝐂𝗁𝖾𝗋𝗋𝗒𝐁𝗈𝗍", Url: "https://t.me/unxsaid", Style: ui.StylePrimary}},
 		},
 	}
 }
@@ -273,9 +273,9 @@ func (a *App) sendWelcomeForUser(b *gotgbot.Bot, chat *gotgbot.Chat, user gotgbo
 			"● ɴᴀᴍᴇ ➥ %s\n"+
 			"● ᴜsᴇʀ ɪᴅ ➥ <code>%d</code>\n"+
 			"● ᴜsᴇʀɴᴀᴍᴇ ➥ %s\n\n"+
-			"❖ ᴘᴏᴡᴇʀᴇᴅ ʙʏ ➥ <a href='%s'>OpusMusic</a>\n"+
+			"❖ ᴘᴏᴡᴇʀᴇᴅ ʙʏ ➥ <a href='https://t.me/unxsaid'>CherryBot (@unxsaid)</a>\n"+
 			"▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▰",
-		groupName, mentionHTML(&user), user.Id, uname, a.Cfg.SupportChat,
+		groupName, mentionHTML(&user), user.Id, uname,
 	)
 	mk := welcomeButtons(chat.Id, true, a.Cfg.SupportChat)
 	if _, ok := a.Rich.SendMenu(chat.Id, welcomeImg, "", text, &mk, true, false); ok {
