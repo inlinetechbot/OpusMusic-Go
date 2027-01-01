@@ -196,6 +196,7 @@ func (a *App) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 		a.Queue.ForceAdd(msg.Chat.Id, item, 0)
 	} else if a.DB.GetCall(msg.Chat.Id) && a.Queue.Len(msg.Chat.Id) > 0 {
 		pos := a.Queue.Add(msg.Chat.Id, item)
+		go a.YT.Prefetch(item.ID, item.Video)
 		if !a.Rich.SendQueued(msg.Chat.Id, sent.MessageId, pos, item, mention, l, a.Queue.List(msg.Chat.Id)) {
 			kb := ui.PlayQueued(msg.Chat.Id, item.ID, l["play_now"])
 			qText := lang.Fmt(l["play_queued"], pos, item.URL, html.EscapeString(item.Title), item.Duration, mention)
@@ -234,9 +235,18 @@ func (a *App) appendPlaylistTracks(chatID int64, tracks []*queue.Item, l map[str
 	}
 	var sb strings.Builder
 	sb.WriteString("<blockquote expandable>")
+	var ids []string
+	var isVid bool
 	for _, tr := range tracks {
 		pos := a.Queue.Add(chatID, tr)
+		if tr.ID != "" {
+			ids = append(ids, tr.ID)
+			isVid = tr.Video
+		}
 		sb.WriteString(fmt.Sprintf("<b>%d.</b> %s\n", pos, html.EscapeString(tr.Title)))
+	}
+	if len(ids) > 0 {
+		go a.YT.PrefetchQueue(ids, isVid)
 	}
 	txt := sb.String()
 	if len(txt) > 1948 {

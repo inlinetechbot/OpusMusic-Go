@@ -30,6 +30,9 @@ const (
 	FailThreshold      = 3
 	BlockDuration      = 10 * time.Minute
 	QuotaBlockDuration = 60 * time.Minute
+	MetaTimeout        = 12 * time.Second
+	MetaCooldown       = 60 * time.Second
+	PrefetchDedup      = 30 * time.Second
 	MaxUploadBytes     = 48 * 1024 * 1024
 	MinMediaBytes      = 10_000
 )
@@ -73,6 +76,11 @@ type Client struct {
 	searchMu    sync.RWMutex
 	searchCache map[string]cachedSearch
 
+	metaMu        sync.Mutex
+	metaDownUntil time.Time
+	prefetchMu    sync.Mutex
+	prefetches    map[string]time.Time
+
 	cookieMu sync.RWMutex
 	cookies  []string
 }
@@ -85,7 +93,7 @@ type cachedSearch struct {
 func New(cfg *config.Config, database *db.Database, bot *gotgbot.Bot) *Client {
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second,
+			Timeout:   20 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		MaxIdleConns:        100,
@@ -103,6 +111,7 @@ func New(cfg *config.Config, database *db.Database, bot *gotgbot.Bot) *Client {
 		locks:        make(map[string]*sync.Mutex),
 		uploading:    make(map[string]bool),
 		searchCache:  make(map[string]cachedSearch),
+		prefetches:   make(map[string]time.Time),
 	}
 
 	if cfg.OpusDLURL != "" {
@@ -357,6 +366,7 @@ func (c *Client) Download(ctx context.Context, videoID string, video bool) (stri
 	start := time.Now()
 	var filePath string
 	if c.cfg.UseAPI && len(c.apis) > 0 {
+		go c.Prefetch(videoID, video)
 		filePath = c.apiDownload(ctx, videoID, video)
 		if filePath != "" {
 			slog.Info("API download success", "id", videoID, "elapsed", time.Since(start).Round(time.Millisecond))
@@ -421,6 +431,165 @@ func (c *Client) markSuccess(api apiEndpoint) {
 	id := c.apiKeyID(api)
 	c.failCount[id] = 0
 	delete(c.blockedUntil, id)
+}
+
+func (c *Client) pickAPI() (apiEndpoint, bool) {
+	c.cbMu.Lock()
+	defer c.cbMu.Unlock()
+	now := time.Now()
+	for _, api := range c.apis {
+		until, ok := c.blockedUntil[c.apiKeyID(api)]
+		if !ok || !now.Before(until) {
+			return api, true
+		}
+	}
+	return apiEndpoint{}, false
+}
+
+// Prefetch notifies the OPUSDL API server in advance to warm up the track.
+func (c *Client) Prefetch(videoID string, video bool) bool {
+	if !c.cfg.UseAPI || !c.cfg.APIPrefetch || len(c.apis) == 0 || videoID == "" {
+		return false
+	}
+	dlType := "audio"
+	if video {
+		dlType = "video"
+	}
+	ck := videoID + "_" + dlType
+	now := time.Now()
+
+	c.prefetchMu.Lock()
+	if exp, ok := c.prefetches[ck]; ok && now.Before(exp) {
+		c.prefetchMu.Unlock()
+		return true
+	}
+	if len(c.prefetches) > 100 {
+		for k, v := range c.prefetches {
+			if now.After(v) {
+				delete(c.prefetches, k)
+			}
+		}
+	}
+	c.prefetches[ck] = now.Add(PrefetchDedup)
+	c.prefetchMu.Unlock()
+
+	api, ok := c.pickAPI()
+	if !ok {
+		return false
+	}
+	q := url.Values{}
+	q.Set("query", videoID)
+	q.Set("dl_type", dlType)
+	q.Set("prefetch", "true")
+	if api.key != "" {
+		q.Set("api_key", api.key)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api.baseURL+"/download?"+q.Encode(), nil)
+	if err != nil {
+		return false
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+// PrefetchQueue sends a bulk prefetch hint to /prefetch_bulk for upcoming tracks.
+func (c *Client) PrefetchQueue(videoIDs []string, video bool) bool {
+	if !c.cfg.UseAPI || !c.cfg.APIPrefetch || len(c.apis) == 0 || len(videoIDs) == 0 {
+		return false
+	}
+	api, ok := c.pickAPI()
+	if !ok {
+		return false
+	}
+	dlType := "audio"
+	if video {
+		dlType = "video"
+	}
+	payload, err := json.Marshal(map[string]any{
+		"queries": videoIDs,
+		"dl_type": dlType,
+	})
+	if err != nil {
+		return false
+	}
+	u := api.baseURL + "/prefetch_bulk"
+	if api.key != "" {
+		u += "?api_key=" + url.QueryEscape(api.key)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(payload))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+func (c *Client) apiGetJSON(ctx context.Context, path string, params url.Values) ([]byte, bool) {
+	if !c.cfg.UseAPI || !c.cfg.UseAPIMeta || len(c.apis) == 0 {
+		return nil, false
+	}
+	c.metaMu.Lock()
+	down := time.Now().Before(c.metaDownUntil)
+	c.metaMu.Unlock()
+	if down {
+		return nil, false
+	}
+	api, ok := c.pickAPI()
+	if !ok {
+		return nil, false
+	}
+	q := url.Values{}
+	for k, vs := range params {
+		for _, v := range vs {
+			q.Add(k, v)
+		}
+	}
+	if api.key != "" {
+		q.Set("api_key", api.key)
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, MetaTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, api.baseURL+path+"?"+q.Encode(), nil)
+	if err != nil {
+		return nil, false
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		slog.Warn("OPUSDL meta API error", "path", path, "slot", api.index, "error", err)
+		c.metaMu.Lock()
+		c.metaDownUntil = time.Now().Add(MetaCooldown)
+		c.metaMu.Unlock()
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		slog.Warn("OPUSDL meta API status", "path", path, "slot", api.index, "status", resp.StatusCode)
+		c.metaMu.Lock()
+		c.metaDownUntil = time.Now().Add(MetaCooldown)
+		c.metaMu.Unlock()
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	return raw, true
 }
 
 func (c *Client) apiDownload(ctx context.Context, videoID string, video bool) string {
@@ -550,11 +719,11 @@ func (c *Client) downloadMediaBodyToFile(body io.Reader, tmp string) (int64, err
 func (c *Client) trySingleAPI(ctx context.Context, api apiEndpoint, videoID string, video bool, ext string, slot int) string {
 	tmp := filepath.Join(DownloadDir, fmt.Sprintf("%s.%s.%d.part", videoID, ext, slot))
 	q := url.Values{}
-	q.Set("url", c.baseURL+videoID)
+	q.Set("query", videoID)
 	if video {
-		q.Set("type", "video")
+		q.Set("dl_type", "video")
 	} else {
-		q.Set("type", "audio")
+		q.Set("dl_type", "audio")
 	}
 	if api.key != "" {
 		q.Set("api_key", api.key)

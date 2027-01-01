@@ -27,6 +27,9 @@ const (
 	defaultAPIRace          = 3
 	defaultAPITotalTimeout  = 60
 	defaultUseAPI           = true
+	defaultUseAPIMeta       = true
+	defaultAPIPrefetch      = true
+	defaultOPUSDLURL        = "https://www.riteshyt.in"
 	defaultRichStart        = true
 	defaultRichHelp         = true
 	defaultRichQueue        = true
@@ -70,6 +73,8 @@ type Config struct {
 	APIRace         int
 	APITotalTimeout int
 	UseAPI          bool
+	UseAPIMeta      bool
+	APIPrefetch     bool
 	RichStart       bool
 	RichHelp        bool
 	RichQueue       bool
@@ -82,8 +87,15 @@ func Load() (*Config, error) {
 	_ = godotenv.Load()
 
 	opusDLURL := strings.TrimRight(strings.TrimSpace(os.Getenv("OPUSDL_URL")), "/")
-	if opusDLURL != "" && !strings.HasPrefix(opusDLURL, "http://") && !strings.HasPrefix(opusDLURL, "https://") {
+	if opusDLURL == "" {
+		opusDLURL = defaultOPUSDLURL
+	} else if !strings.HasPrefix(opusDLURL, "http://") && !strings.HasPrefix(opusDLURL, "https://") {
 		opusDLURL = "https://" + opusDLURL
+	}
+
+	cacheID := envInt64("CACHE_ID", 0)
+	if cacheID == 0 {
+		cacheID = envInt64("CASH_ID", 0)
 	}
 
 	cfg := &Config{
@@ -97,7 +109,7 @@ func Load() (*Config, error) {
 		Session1:  strings.TrimSpace(os.Getenv("SESSION")),
 		Session2:  strings.TrimSpace(os.Getenv("SESSION2")),
 		Session3:  strings.TrimSpace(os.Getenv("SESSION3")),
-		CacheID:   envInt64("CACHE_ID", 0),
+		CacheID:   cacheID,
 		OpusDLURL: opusDLURL,
 
 		// Non-sensitive defaults (configured here; env overrides still respected if set)
@@ -119,6 +131,8 @@ func Load() (*Config, error) {
 		APIRace:         maxInt(1, envInt("API_RACE", defaultAPIRace)),
 		APITotalTimeout: maxInt(5, envInt("API_TOTAL_TIMEOUT", defaultAPITotalTimeout)),
 		UseAPI:          envBool("USE_API", defaultUseAPI),
+		UseAPIMeta:      envBool("USE_API_META", defaultUseAPIMeta),
+		APIPrefetch:     envBool("API_PREFETCH", defaultAPIPrefetch),
 		RichStart:       envBoolDefault("RICH_START", defaultRichStart),
 		RichHelp:        envBoolDefault("RICH_HELP", defaultRichHelp),
 		RichQueue:       envBoolDefault("RICH_QUEUE", defaultRichQueue),

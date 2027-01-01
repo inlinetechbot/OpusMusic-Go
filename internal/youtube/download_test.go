@@ -8,12 +8,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"opusmusic-go/internal/config"
 )
 
-func TestAPIDownloadBinaryAndJSON(t *testing.T) {
+func TestAloneAPIProtocolAndPrefetchAndLookup(t *testing.T) {
 	origDir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -25,13 +26,33 @@ func TestAPIDownloadBinaryAndJSON(t *testing.T) {
 	defer func() { _ = os.Chdir(origDir) }()
 
 	fakeMedia := append([]byte("ID3\x03\x00\x00\x00\x00\x00\x00"), bytes.Repeat([]byte{0x55}, MinMediaBytes+1024)...)
+	var prefetchHit atomic.Bool
+	var bulkHit atomic.Bool
 
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/download":
-			urlParam := r.URL.Query().Get("url")
-			if bytes.Contains([]byte(urlParam), []byte("vidjson")) {
+			q := r.URL.Query()
+			if q.Get("api_key") != "k1" && q.Get("api_key") != "" {
+				http.Error(w, "bad key", http.StatusUnauthorized)
+				return
+			}
+			// Verify Alone API parameters: query=<videoID>&dl_type=audio|video
+			vid := q.Get("query")
+			dlType := q.Get("dl_type")
+			if vid == "" || (dlType != "audio" && dlType != "video") {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"detail":"Media not found."}`))
+				return
+			}
+			if q.Get("prefetch") == "true" {
+				prefetchHit.Store(true)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"status":"queued"}`))
+				return
+			}
+			if vid == "vidjson1234" {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]string{
 					"url": srv.URL + "/cdn/audio.mp3",
@@ -43,6 +64,41 @@ func TestAPIDownloadBinaryAndJSON(t *testing.T) {
 		case "/cdn/audio.mp3":
 			w.Header().Set("Content-Type", "audio/mpeg")
 			_, _ = w.Write(fakeMedia)
+		case "/prefetch_bulk":
+			bulkHit.Store(true)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/details":
+			if r.URL.Query().Get("link") == "" {
+				http.Error(w, "missing link", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"vidid":        "HrnrqYxYrbk",
+				"title":        "Alone Test Track",
+				"duration_min": "03:45",
+				"duration_sec": 225,
+				"thumbnail":    "https://i.ytimg.com/vi/HrnrqYxYrbk/hqdefault.jpg",
+			})
+		case "/search":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": []map[string]any{{
+					"id":       "HrnrqYxYrbk",
+					"title":    "Search Track",
+					"duration": "04:10",
+				}},
+			})
+		case "/playlist":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"videos": []map[string]any{{
+					"id":       "HrnrqYxYrbk",
+					"title":    "Playlist Track 1",
+					"duration": "02:30",
+				}},
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -53,34 +109,45 @@ func TestAPIDownloadBinaryAndJSON(t *testing.T) {
 		OpusDLURL:       srv.URL,
 		OpusDLKeys:      []string{"k1"},
 		UseAPI:          true,
+		UseAPIMeta:      true,
+		APIPrefetch:     true,
 		APIRace:         2,
 		APITotalTimeout: 10,
 	}
 	c := New(cfg, nil, nil)
-	if len(c.apis) != 1 {
-		t.Fatalf("expected 1 API slot, got %d", len(c.apis))
-	}
 
+	// 1) Binary download via query=<id>&dl_type=audio
 	p1, err := c.Download(context.Background(), "vidbin12345", false)
 	if err != nil || p1 == "" {
 		t.Fatalf("expected binary API download success, got p=%q err=%v", p1, err)
 	}
 
+	// 2) JSON URL download
 	p2, err := c.Download(context.Background(), "vidjson1234", false)
 	if err != nil || p2 == "" {
 		t.Fatalf("expected JSON URL API download success, got p=%q err=%v", p2, err)
 	}
 
-	// Keyless OPUSDL_URL should still register 1 endpoint
-	cfgKeyless := &config.Config{
-		OpusDLURL:       srv.URL,
-		UseAPI:          true,
-		APIRace:         1,
-		APITotalTimeout: 10,
+	// 3) Prefetch & bulk prefetch
+	if !c.Prefetch("prefvid1234", false) || !prefetchHit.Load() {
+		t.Fatalf("expected Prefetch to hit /download?prefetch=true")
 	}
-	c2 := New(cfgKeyless, nil, nil)
-	if len(c2.apis) != 1 {
-		t.Fatalf("expected 1 keyless API slot, got %d", len(c2.apis))
+	if !c.PrefetchQueue([]string{"a1234567890", "b1234567890"}, false) || !bulkHit.Load() {
+		t.Fatalf("expected PrefetchQueue to hit /prefetch_bulk")
+	}
+
+	// 4) /details, /search, /playlist
+	itLink, err := c.Search(context.Background(), "https://youtu.be/HrnrqYxYrbk?si=test123", 1, false, "Tester")
+	if err != nil || itLink == nil || itLink.ID != "HrnrqYxYrbk" || itLink.DurationSec != 225 {
+		t.Fatalf("expected /details lookup success, got %+v err=%v", itLink, err)
+	}
+	itText, err := c.Search(context.Background(), "some song name", 2, false, "Tester")
+	if err != nil || itText == nil || itText.ID != "HrnrqYxYrbk" || itText.DurationSec != 250 {
+		t.Fatalf("expected /search lookup success, got %+v err=%v", itText, err)
+	}
+	pl, err := c.Playlist(context.Background(), 5, "Tester", "https://youtube.com/playlist?list=PL123&si=abc", false)
+	if err != nil || len(pl) != 1 || pl[0].ID != "HrnrqYxYrbk" {
+		t.Fatalf("expected /playlist lookup success, got %+v err=%v", pl, err)
 	}
 }
 

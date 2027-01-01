@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -21,8 +22,13 @@ const searchCacheTTL = 15 * time.Minute
 var (
 	ytValidRe   = regexp.MustCompile(`(?i)(https?://)?(www\.|m\.|music\.)?(youtube\.com/(watch\?v=|shorts/|playlist\?list=)|youtu\.be/)([A-Za-z0-9_-]{11}|[A-Za-z0-9_-]{12,})`)
 	ytInvalidRe = regexp.MustCompile(`(?i)(https?://)?(www\.|m\.|music\.)?youtube\.com/(channel/|c/|user/|@|results\?|feed/|clip/|live/|embed/|hashtag/|post/|community)`)
-	ytIDRe      = regexp.MustCompile(`(?:watch\?v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})`)
+	ytIDRe      = regexp.MustCompile(`(?:youtube\.com/(?:[^/]+/.+/|(?:v|e(?:mbed)?)/|shorts/|.*[?&]v=)|youtu\.be/)([A-Za-z0-9_-]{11})`)
+	siParamRe   = regexp.MustCompile(`[?&]si=[^&]*`)
 )
+
+func cleanLink(link string) string {
+	return siParamRe.ReplaceAllString(strings.TrimSpace(link), "")
+}
 
 func ValidURL(raw string) bool {
 	return raw != "" && ytValidRe.MatchString(raw)
@@ -72,9 +78,9 @@ func FormatDuration(sec int) string {
 	return fmt.Sprintf("%02d:%02d", m, s)
 }
 
-// Search searches YouTube quickly via in-memory TTL cache -> Innertube HTTP API (~150-300ms) -> yt-dlp fallback.
+// Search searches YouTube quickly via in-memory TTL cache -> OPUSDL API (/details,/search) -> Innertube HTTP -> yt-dlp fallback.
 func (c *Client) Search(ctx context.Context, query string, msgID int64, video bool, user string) (*queue.Item, error) {
-	query = strings.TrimSpace(query)
+	query = cleanLink(query)
 	if query == "" {
 		return nil, fmt.Errorf("empty query")
 	}
@@ -96,7 +102,9 @@ func (c *Client) Search(ctx context.Context, query string, msgID int64, video bo
 
 	var result *queue.Item
 	var err error
-	if vid := ExtractVideoID(query); vid != "" {
+	if item := c.apiLookup(ctx, query, msgID, video, user); item != nil {
+		result = item
+	} else if vid := ExtractVideoID(query); vid != "" {
 		if item, e := c.fetchInnertubePlayer(ctx, vid, msgID, video, user); e == nil && item != nil {
 			result = item
 		} else if item, e := c.searchInnertubeOne(ctx, vid, msgID, video, user); e == nil && item != nil {
@@ -479,7 +487,155 @@ func (c *Client) searchYtDlpOne(ctx context.Context, target string, msgID int64,
 	}, nil
 }
 
-func (c *Client) Playlist(ctx context.Context, limit int, user, url string, video bool) ([]*queue.Item, error) {
+func (c *Client) apiItemToQueue(raw map[string]any, msgID int64, video bool, user string) *queue.Item {
+	if raw == nil {
+		return nil
+	}
+	vid, _ := raw["id"].(string)
+	if vid == "" {
+		vid, _ = raw["vidid"].(string)
+	}
+	if vid == "" {
+		return nil
+	}
+	title, _ := raw["title"].(string)
+	if title == "" {
+		title = "Unknown"
+	}
+	if len([]rune(title)) > 48 {
+		title = string([]rune(title)[:48])
+	}
+
+	dur, _ := raw["duration"].(string)
+	if dur == "" {
+		dur, _ = raw["duration_min"].(string)
+	}
+	var durSec int
+	switch v := raw["duration_sec"].(type) {
+	case float64:
+		durSec = int(v)
+	case int:
+		durSec = v
+	case string:
+		durSec, _ = strconv.Atoi(v)
+	}
+	if durSec <= 0 && dur != "" {
+		durSec = ToSeconds(dur)
+	}
+	if dur == "" {
+		dur = FormatDuration(durSec)
+	}
+
+	link, _ := raw["link"].(string)
+	if link == "" {
+		link = c.baseURL + vid
+	}
+	link = strings.Split(link, "&list=")[0]
+
+	thumb := fmt.Sprintf("https://i.ytimg.com/vi/%s/hqdefault.jpg", vid)
+	if t, ok := raw["thumbnail"].(string); ok && t != "" {
+		thumb = strings.Split(t, "?")[0]
+	} else if arr, ok := raw["thumbnails"].([]any); ok && len(arr) > 0 {
+		last := arr[len(arr)-1]
+		switch lt := last.(type) {
+		case string:
+			if lt != "" {
+				thumb = strings.Split(lt, "?")[0]
+			}
+		case map[string]any:
+			if u, _ := lt["url"].(string); u != "" {
+				thumb = strings.Split(u, "?")[0]
+			}
+		}
+	}
+
+	var channelName string
+	switch ch := raw["channel"].(type) {
+	case string:
+		channelName = ch
+	case map[string]any:
+		channelName, _ = ch["name"].(string)
+	}
+
+	var viewCount string
+	switch vc := raw["viewCount"].(type) {
+	case string:
+		viewCount = vc
+	case map[string]any:
+		viewCount, _ = vc["short"].(string)
+	}
+
+	return &queue.Item{
+		ID:          vid,
+		ChannelName: channelName,
+		Duration:    dur,
+		DurationSec: durSec,
+		MessageID:   msgID,
+		Title:       title,
+		Thumbnail:   thumb,
+		URL:         link,
+		User:        user,
+		ViewCount:   viewCount,
+		Video:       video,
+	}
+}
+
+func (c *Client) apiLookup(ctx context.Context, query string, msgID int64, video bool, user string) *queue.Item {
+	if vid := ExtractVideoID(query); vid != "" {
+		p := url.Values{}
+		p.Set("link", c.baseURL+vid)
+		raw, ok := c.apiGetJSON(ctx, "/details", p)
+		if !ok {
+			return nil
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return nil
+		}
+		return c.apiItemToQueue(doc, msgID, video, user)
+	}
+	p := url.Values{}
+	p.Set("query", query)
+	p.Set("limit", "1")
+	raw, ok := c.apiGetJSON(ctx, "/search", p)
+	if !ok {
+		return nil
+	}
+	var doc struct {
+		Result []map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Result) == 0 {
+		return nil
+	}
+	return c.apiItemToQueue(doc.Result[0], msgID, video, user)
+}
+
+func (c *Client) Playlist(ctx context.Context, limit int, user, rawURL string, video bool) ([]*queue.Item, error) {
+	cleaned := cleanLink(rawURL)
+	p := url.Values{}
+	p.Set("link", cleaned)
+	p.Set("limit", strconv.Itoa(limit))
+	if raw, ok := c.apiGetJSON(ctx, "/playlist", p); ok {
+		var doc struct {
+			Videos []map[string]any `json:"videos"`
+		}
+		if err := json.Unmarshal(raw, &doc); err == nil && len(doc.Videos) > 0 {
+			var tracks []*queue.Item
+			for _, v := range doc.Videos {
+				if len(tracks) >= limit {
+					break
+				}
+				if it := c.apiItemToQueue(v, 0, video, user); it != nil {
+					it.ViewCount = ""
+					tracks = append(tracks, it)
+				}
+			}
+			if len(tracks) > 0 {
+				return tracks, nil
+			}
+		}
+	}
+
 	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
@@ -490,7 +646,7 @@ func (c *Client) Playlist(ctx context.Context, limit int, user, url string, vide
 		"--flat-playlist",
 		"--playlist-end", strconv.Itoa(limit),
 		"--dump-single-json",
-		url,
+		cleaned,
 	)
 	out, err := cmd.Output()
 	if err != nil {
