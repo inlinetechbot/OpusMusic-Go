@@ -235,10 +235,10 @@ func SourceMarkup(l map[string]string) gotgbot.InlineKeyboardMarkup {
 	return gotgbot.InlineKeyboardMarkup{
 		InlineKeyboard: [][]gotgbot.InlineKeyboardButton{
 			{
-				{Text: "🍒 𝐂𝗁𝖾𝗋𝗋𝗒𝐁𝗈𝗍 (@unxsaid)", Url: "https://t.me/unxsaid", Style: StylePrimary},
+				{Text: "🍒 Owner ", Url: "https://t.me/unxsaid", Style: StylePrimary},
 			},
 			{
-				{Text: strOr(l, "support", "💬 𝐒𝗎𝗉𝗉𝗈𝗋𝗍"), Url: "https://t.me/unxsaid", Style: StyleSuccess},
+				{Text: strOr(l, "Developer", "💬 𝐒𝗎𝗉𝗉𝗈𝗋𝗍"), Url: "https://t.me/unxsaid", Style: StyleSuccess},
 			},
 			{
 				{Text: strOr(l, "back", "⇲ 𝐁𝖺𝖼𝗄"), CallbackData: "source_back", Style: StyleSuccess},
