@@ -30,6 +30,7 @@ const (
 	defaultUseAPIMeta       = true
 	defaultAPIPrefetch      = true
 	defaultOPUSDLURL        = "https://www.riteshyt.in"
+	defaultFoxyAPIURL       = "https://foxry.in"
 	defaultRichStart        = true
 	defaultRichHelp         = true
 	defaultRichQueue        = true
@@ -49,10 +50,14 @@ type Config struct {
 	Session1   string
 	Session2   string
 	Session3   string
-	CacheID    int64
-	OpusDLURL  string
-	OpusDLKeys []string
-	CookiesURL []string
+	CacheID       int64
+	OpusDLURL     string
+	OpusDLURLSet  bool
+	OpusDLKeys    []string
+	FoxyAPIURL    string
+	FoxyAPIURLSet bool
+	FoxyAPIKeys   []string
+	CookiesURL    []string
 
 	// Bot settings & UI configuration (filled with built-in defaults; env override optional)
 	DurationLimit   int // seconds
@@ -86,11 +91,25 @@ type Config struct {
 func Load() (*Config, error) {
 	_ = godotenv.Load()
 
-	opusDLURL := strings.TrimRight(strings.TrimSpace(os.Getenv("OPUSDL_URL")), "/")
+	rawOpusDLURL := strings.TrimRight(strings.TrimSpace(os.Getenv("OPUSDL_URL")), "/")
+	opusDLURLSet := rawOpusDLURL != ""
+	opusDLURL := rawOpusDLURL
 	if opusDLURL == "" {
 		opusDLURL = defaultOPUSDLURL
 	} else if !strings.HasPrefix(opusDLURL, "http://") && !strings.HasPrefix(opusDLURL, "https://") {
 		opusDLURL = "https://" + opusDLURL
+	}
+
+	rawFoxyURL := strings.TrimRight(strings.TrimSpace(os.Getenv("FOXY_API_URL")), "/")
+	if rawFoxyURL == "" {
+		rawFoxyURL = strings.TrimRight(strings.TrimSpace(os.Getenv("FALLBACK_API_URL")), "/")
+	}
+	foxyURLSet := rawFoxyURL != ""
+	foxyAPIURL := rawFoxyURL
+	if foxyAPIURL == "" {
+		foxyAPIURL = defaultFoxyAPIURL
+	} else if !strings.HasPrefix(foxyAPIURL, "http://") && !strings.HasPrefix(foxyAPIURL, "https://") {
+		foxyAPIURL = "https://" + foxyAPIURL
 	}
 
 	cacheID := envInt64("CACHE_ID", 0)
@@ -100,17 +119,20 @@ func Load() (*Config, error) {
 
 	cfg := &Config{
 		// Sensitive environment variables
-		APIID:     int32(envInt("API_ID", 0)),
-		APIHash:   strings.TrimSpace(os.Getenv("API_HASH")),
-		BotToken:  strings.TrimSpace(os.Getenv("BOT_TOKEN")),
-		MongoURL:  strings.TrimSpace(os.Getenv("MONGO_URL")),
-		LoggerID:  envInt64("LOGGER_ID", 0),
-		OwnerIDs:  parseInt64List(os.Getenv("OWNER_ID")),
-		Session1:  strings.TrimSpace(os.Getenv("SESSION")),
-		Session2:  strings.TrimSpace(os.Getenv("SESSION2")),
-		Session3:  strings.TrimSpace(os.Getenv("SESSION3")),
-		CacheID:   cacheID,
-		OpusDLURL: opusDLURL,
+		APIID:         int32(envInt("API_ID", 0)),
+		APIHash:       strings.TrimSpace(os.Getenv("API_HASH")),
+		BotToken:      strings.TrimSpace(os.Getenv("BOT_TOKEN")),
+		MongoURL:      strings.TrimSpace(os.Getenv("MONGO_URL")),
+		LoggerID:      envInt64("LOGGER_ID", 0),
+		OwnerIDs:      parseInt64List(os.Getenv("OWNER_ID")),
+		Session1:      strings.TrimSpace(os.Getenv("SESSION")),
+		Session2:      strings.TrimSpace(os.Getenv("SESSION2")),
+		Session3:      strings.TrimSpace(os.Getenv("SESSION3")),
+		CacheID:       cacheID,
+		OpusDLURL:     opusDLURL,
+		OpusDLURLSet:  opusDLURLSet,
+		FoxyAPIURL:    foxyAPIURL,
+		FoxyAPIURLSet: foxyURLSet,
 
 		// Non-sensitive defaults (configured here; env overrides still respected if set)
 		DurationLimit:   envInt("DURATION_LIMIT", defaultDurationLimitMin) * 60,
@@ -146,20 +168,36 @@ func Load() (*Config, error) {
 			cfg.CookiesURL = append(cfg.CookiesURL, u)
 		}
 	}
-	seenKeys := make(map[string]struct{})
+	parseAPIKeys := func(raw string) []string {
+		seen := make(map[string]struct{})
+		var out []string
+		for _, k := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\t' }) {
+			k = strings.TrimSpace(k)
+			if k == "" || k == "YOUR_API_KEY" || k == "YOUR_FOXY_API_KEY" {
+				continue
+			}
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				out = append(out, k)
+			}
+		}
+		return out
+	}
+
 	rawKeys := strings.TrimSpace(os.Getenv("OPUSDL_KEY"))
 	if rawKeys == "" {
 		rawKeys = strings.TrimSpace(os.Getenv("OPUSDL_KEYS"))
 	}
-	for _, k := range strings.FieldsFunc(rawKeys, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\t' }) {
-		k = strings.TrimSpace(k)
-		if k != "" {
-			if _, ok := seenKeys[k]; !ok {
-				seenKeys[k] = struct{}{}
-				cfg.OpusDLKeys = append(cfg.OpusDLKeys, k)
-			}
-		}
+	cfg.OpusDLKeys = parseAPIKeys(rawKeys)
+
+	rawFoxyKeys := strings.TrimSpace(os.Getenv("FOXY_API_KEY"))
+	if rawFoxyKeys == "" {
+		rawFoxyKeys = strings.TrimSpace(os.Getenv("FOXY_API_KEYS"))
 	}
+	if rawFoxyKeys == "" {
+		rawFoxyKeys = strings.TrimSpace(os.Getenv("FALLBACK_API_KEY"))
+	}
+	cfg.FoxyAPIKeys = parseAPIKeys(rawFoxyKeys)
 
 	var missing []string
 	if cfg.APIID == 0 {

@@ -580,6 +580,56 @@ func (c *Client) apiItemToQueue(raw map[string]any, msgID int64, video bool, use
 	}
 }
 
+func unwrapAPIMap(doc map[string]any) map[string]any {
+	if doc == nil {
+		return nil
+	}
+	for _, k := range []string{"data", "result", "video", "track", "song", "info"} {
+		if sub, ok := doc[k].(map[string]any); ok {
+			return sub
+		}
+	}
+	return doc
+}
+
+func extractAPIItems(raw []byte, keys ...string) []map[string]any {
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
+	}
+	toSlice := func(arr []any) []map[string]any {
+		var out []map[string]any
+		for _, el := range arr {
+			if m, ok := el.(map[string]any); ok {
+				out = append(out, unwrapAPIMap(m))
+			}
+		}
+		return out
+	}
+	if arr, ok := parsed.([]any); ok {
+		return toSlice(arr)
+	}
+	doc, ok := parsed.(map[string]any)
+	if !ok {
+		return nil
+	}
+	for _, k := range keys {
+		if arr, ok := doc[k].([]any); ok {
+			return toSlice(arr)
+		}
+	}
+	for _, k := range []string{"data", "result", "video", "track", "song", "info"} {
+		if sub, ok := doc[k].(map[string]any); ok {
+			for _, listKey := range keys {
+				if arr, ok := sub[listKey].([]any); ok {
+					return toSlice(arr)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (c *Client) apiLookup(ctx context.Context, query string, msgID int64, video bool, user string) *queue.Item {
 	if vid := ExtractVideoID(query); vid != "" {
 		p := url.Values{}
@@ -592,7 +642,7 @@ func (c *Client) apiLookup(ctx context.Context, query string, msgID int64, video
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			return nil
 		}
-		return c.apiItemToQueue(doc, msgID, video, user)
+		return c.apiItemToQueue(unwrapAPIMap(doc), msgID, video, user)
 	}
 	p := url.Values{}
 	p.Set("query", query)
@@ -601,13 +651,11 @@ func (c *Client) apiLookup(ctx context.Context, query string, msgID int64, video
 	if !ok {
 		return nil
 	}
-	var doc struct {
-		Result []map[string]any `json:"result"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Result) == 0 {
+	items := extractAPIItems(raw, "result", "results", "tracks", "items", "videos", "data")
+	if len(items) == 0 {
 		return nil
 	}
-	return c.apiItemToQueue(doc.Result[0], msgID, video, user)
+	return c.apiItemToQueue(items[0], msgID, video, user)
 }
 
 func (c *Client) Playlist(ctx context.Context, limit int, user, rawURL string, video bool) ([]*queue.Item, error) {
@@ -616,12 +664,10 @@ func (c *Client) Playlist(ctx context.Context, limit int, user, rawURL string, v
 	p.Set("link", cleaned)
 	p.Set("limit", strconv.Itoa(limit))
 	if raw, ok := c.apiGetJSON(ctx, "/playlist", p); ok {
-		var doc struct {
-			Videos []map[string]any `json:"videos"`
-		}
-		if err := json.Unmarshal(raw, &doc); err == nil && len(doc.Videos) > 0 {
+		items := extractAPIItems(raw, "videos", "results", "tracks", "items", "playlist", "data")
+		if len(items) > 0 {
 			var tracks []*queue.Item
-			for _, v := range doc.Videos {
+			for _, v := range items {
 				if len(tracks) >= limit {
 					break
 				}

@@ -213,7 +213,9 @@ func (a *App) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 		fp := a.YT.FindDownloaded(item.ID, item.Video)
 		if fp == "" {
 			a.editText(msg.Chat.Id, sent.MessageId, l["play_downloading"], nil)
-			path, err := a.YT.Download(bg, item.ID, item.Video)
+			dlCtx, cancelDL := context.WithTimeout(bg, 95*time.Second)
+			path, err := a.YT.Download(dlCtx, item.ID, item.Video)
+			cancelDL()
 			if err != nil || path == "" {
 				a.Queue.RemoveCurrent(msg.Chat.Id)
 				a.editText(msg.Chat.Id, sent.MessageId, lang.Fmt(l["error_no_file"], a.Cfg.SupportChat), nil)
